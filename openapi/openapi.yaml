@@ -1,0 +1,2313 @@
+openapi: 3.0.0
+info:
+  title: .ee RDAP API
+  version: 1.0.0
+  description: |
+    This is the Registration Data Access Protocol service for the `.ee` top-level domain,
+    operated by the Estonian Internet Foundation (EIS / Internet Eesti). RDAP is the
+    IETF successor to the legacy WHOIS protocol: a RESTful, JSON-over-HTTPS interface for
+    looking up registration data — who the registrar is, when a domain was registered and
+    expires, its status, nameservers and DNSSEC, and the registrant and contact data that may
+    be shown to **you**.
+
+    Use of the service is subject to the
+    [WHOIS Terms and Conditions](https://www.internet.ee/domains/whois-terms-and-conditions).
+
+    The service implements:
+
+    | RFC | What it covers |
+    |-----|----------------|
+    | **RFC 7480** | RDAP HTTP transport, status codes, media type |
+    | **RFC 9082** | RDAP query format (the lookup/search paths) |
+    | **RFC 9083** | RDAP JSON response format (the object model below) |
+    | **RFC 9537** | Redacted fields in RDAP (the `redacted[]` array + `redacted` conformance) |
+    | **RFC 9560** | `farv1` Federated Authentication for RDAP (eeID OpenID Connect) |
+
+    # Getting started
+
+    All queries go under a base URL that ends in `/rdap`:
+
+    | Environment | Base URL |
+    |-------------|----------|
+    | Production | not launched yet; the address will be announced (planned: `https://rdap.internet.ee/rdap`) |
+    | Staging (EIS test data) | `https://rdap.cloud.tld.ee/rdap` |
+
+    No sign-up is needed for public data:
+
+    ```
+    curl -s https://rdap.cloud.tld.ee/rdap/domain/example.ee | jq .
+    ```
+
+    or with the command-line client (see [Command-line client: rdap-cli](#section/Command-line-client:-rdap-cli)):
+
+    ```
+    rdap-cli server add ee https://rdap.cloud.tld.ee/rdap
+    rdap-cli server use ee
+    rdap-cli domain example.ee
+    ```
+
+    Only HTTPS is served. Send `Accept: application/rdap+json` (plain `application/json` also
+    works). Every response is `application/rdap+json` and carries `rdapConformance`
+    (`rdap_level_0`, plus `redacted` when the response withholds data, plus `farv1` on `/help`
+    and the session endpoints) and `lang` (`en`); successful object responses also carry
+    `notices`.
+
+    # What you can ask
+
+    | Query | Request | Notes |
+    |-------|---------|-------|
+    | A domain | `GET /rdap/domain/{name}` | `{name}` with Estonian letters (`näide.ee`) or in punycode (`xn--nide-loa.ee`), any letter case, optional trailing dot. |
+    | Search domains by name | `GET /rdap/domains?name={pattern}` | See the rules below. The operator can switch search off; it then answers `501`. |
+    | Service information | `GET /rdap/help` | Notices, terms of service, rate-limit and authentication summary. |
+
+    `HEAD` works wherever `GET` does; any other method answers `405 Method Not Allowed`.
+
+    Not offered — these answer `501 Not Implemented`: nameserver and entity lookups
+    (`/nameserver/…`, `/entity/…`), IP and AS-number lookups (`/ip/…`, `/autnum/…`), and
+    nameserver / entity searches (`/nameservers`, `/entities`, `/domains?nsLdhName=…`,
+    `/domains?nsIp=…`). The nameservers, contacts and registrar of a domain are inside the domain
+    answer.
+
+    **Search rules.** One `*`, only at the end; at least 2 characters before it; `.ee` names only
+    (`exa*` and `exa*.ee` mean the same). A `*` at the start or in the middle answers `422`;
+    other malformed patterns answer `400`. At most 100 domains per answer — a truncation notice
+    says when the list was cut. Search answers never go above the detailed tier, even for
+    privileged callers.
+
+    **Inactive domains** (for example blocked, at auction, pending registration or pending
+    delete) answer with name, status, explanatory remarks and DNSSEC data if any; a `redacted`
+    entry lists each part that was removed. Privileged callers see the full record.
+
+    # Differentiated disclosure (privacy model)
+
+    `.ee` registration data contains personal data. The same domain gives different answers
+    depending on **who asks**: the structure is the same, only the disclosed data changes. The
+    `redacted` array (RFC 9537) in each answer lists exactly what was withheld from you, so you
+    can tell "hidden for privacy" from "does not exist"; a withheld name keeps an empty `fn`.
+
+    In plain terms (2027 policy):
+
+    * **Public** — anyone, no sign-in: domain status and dates; registrar name, website, phone,
+      e-mail and address; nameservers and DNSSEC. Names, e-mails and phones of the registrant and
+      contacts only where the person or company chose to publish them.
+    * **Detailed** — signed in with eeID: adds the domain's last-changed date and hold/delete
+      remarks; for a **company** registrant its name, registry code, country, e-mail and phone;
+      technical contacts that are companies. A private person's data stays hidden unless that
+      person chose to publish it — signing in alone never reveals it.
+    * **Privileged** — eeID **and** an access grant from EIS: all registration data the service
+      holds, nothing withheld. Privileged access cannot be requested through the service;
+      authorised organisations (police, CERT, RIA) arrange it with EIS, it is tied to a named
+      person's eeID identity and a recorded legal basis, and every privileged query is logged.
+
+    The exact rules follow.
+
+    Production activation of the 2027 policy is planned for **2027-01-18**, at the release-plan
+    timestamp in `DISCLOSURE_POLICY_ACTIVE_FROM`. Before that instant the legacy policy is
+    served; at/after it, lookup and search use the 2027 policy. Malformed timestamps fail boot.
+
+    | 2027 tier | Who | What is disclosed |
+    |-----------|-----|-------------------|
+    | **Public** | Anonymous | Domain registration/expiration and technical data; per-contact volunteered name/email/phone only (publishable AND disclosed). Registrant kind always; no registry code/country, domain last changed/outzone/delete or entity change dates. |
+    | **Detailed** | Authenticated | Public plus domain last changed/outzone/delete; org registrant name/code/country/email, phone if system-matched or volunteered; org tech name/email/phone. Private registrants, all admins and private/missing-kind tech remain volunteered-only. |
+    | **Privileged** | Active grant + enabled privileged disclosure | Every value available in the blob, all entity dates and date remarks, org contact codes/countries; no redacted member, lookup Privileged Access notice. Disabled flag falls back to detailed. |
+
+    System-matched registrant phone is **not** public consent. Each contact uses its own kind/gates.
+    Registrar email/formatted address and nameserver `ipAddresses` are shown at all 2027 tiers when
+    present. Older blobs fall back to hostnames without IPs, no registrar email/address and individual
+    contacts. Missing fields have no phantom redaction. Natural-person identity codes/full addresses
+    and registrar registry numbers are absent from the blob and never fetched elsewhere. DS records
+    (`secureDNS.dsData`) are shown at every tier when the registry record carries them.
+    Detailed/privileged 200 lookup/search responses use `Cache-Control: private, no-store` under
+    both policies.
+
+    **Legacy policy — until activation (planned 2027-01-18), or while the switch is set to `legacy` or a future instant:**
+
+    | Tier | Who | What is disclosed |
+    |------|-----|-------------------|
+    | **Anonymous** (default) | Any unauthenticated caller | Domain technical data + organisation (legal-person) contacts. **Natural-person registrant/contact name, e-mail and phone are removed**, and a `redacted[]` array (RFC 9537) describes what was withheld. |
+    | **Authenticated** | A caller presenting a valid RDAP-issued token | Reveals more than anonymous **only for an active ORG-registrant domain**: the organisation registrant's e-mail & phone and the full administrative/technical contact data. A **natural-person-registrant** domain is **identical to anonymous** even when authenticated (its administrative/technical natural-person name & e-mail stay redacted). |
+    | **Privileged** | An authenticated caller with an active registry-side authorisation grant (e.g. law enforcement / CERT / RIA) | The natural-person contact details lower tiers redact — the **registrant, administrative and technical** contact `fn` (name), `email` and `tel` (phone) unmasked — plus the org registrant's e-mail & phone. **No `redacted[]`**, and a *Privileged Access* notice records the legal basis. The service holds **no glue IP addresses, postal addresses or national identity codes** to disclose, so the structural fields (`objectClassName`, `ldhName`, `status`, domain-level events, nameserver host names, DNSSEC data) are **identical across all three tiers** — the privileged tier differs only by the unmasked contact vCards, the absent `redacted[]`, and the notice. |
+
+    The redaction is enforced server-side; an anonymous caller can never obtain natural-person
+    PII by any query. See the response examples on `GET /rdap/domain/{name}`.
+
+    > **Note on placeholder text.** Some notice / legal-basis wording in this service is a
+    > pre-launch **placeholder** pending legal sign-off; it is reflected here as-is and is not
+    > final legal text.
+
+    # Authentication
+
+    The API is **anonymous by default** — most callers send no credentials. To obtain the
+    detailed or privileged tier you present an **RDAP-issued API token** — an opaque credential
+    minted by this service, **not** an eeID `id_token`.
+
+    **1. Get a token.** Open the site root `/` (or `/rdap/farv1_session/login`) in a browser and
+    press **Log in with eeID**. After sign-in the page shows your **API token once**: copy it,
+    it cannot be shown again. That first token is a **session** token (~8 hours). On the same page
+    ("Issue another token") you can issue more:
+
+    | Class | Valid for | Use |
+    |-------|-----------|-----|
+    | `session` | ~8 hours | interactive work |
+    | `machine` | ~90 days | scripts and automated clients; give it a label, e.g. `ci-pipeline` |
+
+    A `machine` token can only be issued within **10 minutes** of signing in (otherwise the page
+    asks you to sign in again), and one person can hold at most **5** of them. A slot frees when a
+    token expires, or when it is revoked and was issued more than an hour ago.
+
+    **2. Send it** on every request, as a Bearer token:
+
+    ```
+    curl -s -H "Authorization: Bearer $TOKEN" https://rdap.cloud.tld.ee/rdap/domain/example.ee
+    ```
+
+    Clients that only support HTTP Basic authentication can send the token as the **password**;
+    the user name is ignored (`curl -u "any:$TOKEN" …`). Basic credentials sent by a browser from
+    another web site (`Sec-Fetch-Site: cross-site`) are refused. A browser in which you signed in
+    is also recognised by its `__Host-rdap_session` cookie.
+
+    A presented credential that is expired, revoked, unknown or malformed is refused with
+    **`401 Unauthorized`** and a `WWW-Authenticate` challenge — never silently answered as
+    anonymous. Remove the header to query anonymously. If the registry cannot be reached while the
+    token is being checked, the answer is `503` with `Retry-After: 30`.
+
+    **3. Privileged** access additionally requires an **active grant** registered for your eeID
+    subject on the registry side. You do nothing extra — the grant is looked up server-side; if none
+    is active, or the grant lookup fails, you receive the detailed tier (the service never elevates
+    on error). Privileged disclosure is **off by default** and enabled per operator.
+
+    **Manage and revoke tokens** at `/rdap/farv1_session/tokens` (after signing in): it lists your
+    tokens (label, class, issue and expiry time, last use) and revokes one or all of them; revoked
+    tokens stop working at once. Revoke a token whenever it may have leaked. **Log out** ends the
+    browser session and revokes the token issued at that login. Keep tokens secret: anyone holding
+    one sees what you see.
+
+    The token is **opaque** (it is not a JWT), is stored server-side only as a keyed HMAC
+    digest, and is never logged. The `farv1_openidcConfiguration` member of `GET /rdap/help`
+    advertises the supported eeID OpenID Connect modes and issuer.
+
+    # Rate limiting
+
+    Requests are limited per IP address (IPv6: per `/56` network) and per signed-in identity.
+    Defaults:
+
+    | Who | Limit |
+    |-----|-------|
+    | Public | 1 request per second, 2 000 per day |
+    | Signed in | 5 requests per second, 10 000 per day |
+    | Privileged | 10 requests per second, 50 000 per day |
+    | Search | 1 search per 10 seconds; public also 200 per day |
+
+    Any request that carries a credential is also limited to 5 per second from one IP address.
+    Windows are aligned to the clock (a burst that crosses a second boundary is counted in two
+    windows). Over a limit the service answers **`429 Too Many Requests`** with a `Retry-After`
+    header in seconds (RFC 6585 §4). The operator may change these numbers; `GET /rdap/help`
+    describes the policy in force.
+
+    # Errors
+
+    Every error renders the same RFC 9083 §6 error document
+    (`rdapConformance`, `lang`, `errorCode`, `title`, `description[]`) — with **generic**
+    messages that never reveal whether a specific record exists:
+
+    * **400** — a malformed domain name or search pattern.
+    * **401** — a bad, expired or revoked token, an `Authorization` header without a token, or
+      an expired browser session. Carries `WWW-Authenticate`.
+    * **404** — not found / out of scope: an unknown record **or** a syntactically valid but
+      **non-`.ee`** name.
+    * **405** — a method other than `GET`/`HEAD`; carries `Allow`.
+    * **422** — a search pattern with a `*` that is not at the end.
+    * **429** — a rate limit was exceeded; carries `Retry-After`.
+    * **501** — a query type the service does not offer (nameserver and entity lookups, `autnum`,
+      `ip`, nameserver/entity searches, and domain search when switched off).
+    * **503** — temporarily unavailable (the registry cannot be reached while a token is checked,
+      or the rate-limit store is down); carries `Retry-After`. Public lookups without a token are
+      served from a local copy and do not depend on the registry.
+
+    # Caching and browsers
+
+    * Public answers may be read from any web page (CORS `Access-Control-Allow-Origin: *`).
+    * Detailed and privileged answers are sent with `Cache-Control: private, no-store` and without
+      CORS headers, so other web sites cannot read them through your browser.
+
+    # Command-line client: rdap-cli
+
+    `rdap-cli` is EIS's command-line RDAP client. It prints a readable summary of a domain (or the
+    raw JSON with `--json`), signs in with eeID and keeps your token, and also queries the RDAP
+    server of any other zone listed in the IANA bootstrap registry. One binary, no dependencies.
+
+    **Install.** Download the file for your system from the
+    [latest release](https://github.com/internetee/rdap-cli/releases/latest):
+
+    | System | File |
+    |--------|------|
+    | Windows (x64) | `rdap-cli-x86_64-pc-windows-msvc.exe` |
+    | macOS, Apple Silicon | `rdap-cli-aarch64-apple-darwin` |
+    | macOS, Intel | `rdap-cli-x86_64-apple-darwin` |
+    | Linux (x64) | `rdap-cli-x86_64-unknown-linux-musl` |
+    | Linux (ARM64) | `rdap-cli-aarch64-unknown-linux-musl` |
+
+    Check the download against `SHA256SUMS` from the same release. On macOS and Linux rename the
+    file to `rdap-cli`, run `chmod +x rdap-cli` and move it to a folder on your `PATH` (for
+    example `/usr/local/bin`). The macOS files are not signed: if macOS refuses to open the file,
+    run `xattr -d com.apple.quarantine /usr/local/bin/rdap-cli` once. On Windows rename the file
+    to `rdap-cli.exe` and put it in a folder on your `PATH`; if SmartScreen warns about an unknown
+    publisher, choose "More info", then "Run anyway". `rdap-cli --version` checks the install.
+
+    **Choose the server.** `.ee` lookups, search and login go to the default server:
+
+    ```
+    rdap-cli server add ee https://rdap.cloud.tld.ee/rdap   # add (or change) a server
+    rdap-cli server use ee                                  # make it the default
+    rdap-cli server list                                    # * marks the default
+    ```
+
+    Any command can use another server once with `--server <name or URL>` or the `RDAP_SERVER`
+    environment variable.
+
+    **Look things up.**
+
+    ```
+    rdap-cli domain example.ee        # a .ee domain
+    rdap-cli domain näide.ee          # internationalised names as typed (or xn--…)
+    rdap-cli domain example.com       # other zones: server found via the IANA bootstrap registry
+    rdap-cli search 'exa*.ee'         # quote the pattern so the shell does not expand *
+    rdap-cli server-help              # the server's notices and terms
+    rdap-cli --json domain example.ee # raw RDAP JSON
+    ```
+
+    **Sign in for more data.** `rdap-cli login` opens the eeID login page in your browser; sign
+    in, copy the token the page shows and paste it at the prompt. rdap-cli checks it with the server
+    and saves it. For scripts, issue a `machine` token and either pipe it in once
+    (`printf '%s\n' "$TOKEN" | rdap-cli login`) or pass it per run in `RDAP_TOKEN`, which takes
+    precedence over the saved token. `rdap-cli status` shows the server and token in use.
+    `rdap-cli logout` deletes the token from your computer and opens the token page, where you
+    can revoke it on the server.
+
+    The token is only sent to the server it was saved for, never over plain `http://` (except to
+    `localhost`), never to bootstrap servers and never across redirects. Settings live in
+    `~/.config/rdap-cli/config.json` (Windows: `%USERPROFILE%\.config\rdap-cli\config.json`),
+    readable only by you.
+
+    **Errors** go to standard error with exit status 1; for `401`, `429` and `503` rdap-cli adds
+    what to do (sign in again, or how many seconds to wait). An HTML `404` means the server URL is
+    wrong — for `.ee` it ends in `/rdap`.
+
+  contact:
+    name: Estonian Internet Foundation
+    url: https://www.internet.ee/
+  license:
+    name: WHOIS Terms and Conditions
+    url: https://www.internet.ee/domains/whois-terms-and-conditions
+
+servers:
+  - url: https://rdap.cloud.tld.ee
+    description: Staging server (EIS test data)
+  - url: https://rdap.internet.ee
+    description: Production server (placeholder host — to be confirmed at go-live)
+
+tags:
+  - name: Service
+    description: Service-level help & terms document.
+  - name: Domain
+    description: Exact domain lookup — the primary RDAP query.
+  - name: Optional lookups
+    description: >-
+      Nameserver and entity lookups always answer `501 Not Implemented` (their data is inside
+      the domain answer). Domain search is switched on per operator; while off it answers `501`.
+  - name: Authentication
+    description: >-
+      RFC 9560 `farv1` eeID session login and the browser session-state endpoints. Used to
+      obtain and manage the Bearer token for authenticated / privileged access.
+  - name: Operations
+    description: Non-RDAP service health endpoint.
+
+security:
+  - {}                     # anonymous is allowed on every endpoint
+  - bearerAuth: []         # ...an RDAP-issued token elevates the tier
+  - basicAuth: []          # ...or the same token as the Basic password
+
+paths:
+  /rdap/help:
+    get:
+      tags: [Service]
+      summary: Service help & terms document
+      operationId: getHelp
+      security:
+        - {}
+      description: |
+        Returns the service-level help document (RFC 9083 §7): the `rdapConformance`, the
+        service `notices` (Terms of Service, Rate Limiting Policy, Authentication, RDAP
+        Conformance), and — when eeID is enabled — the `farv1_openidcConfiguration` member
+        describing the OpenID Connect authentication options and the eeID issuer.
+
+        This endpoint performs **no** registry database read; the body is fixed and
+        data-free. `GET` also serves `HEAD`; any other method returns `405`.
+      x-codeSamples:
+        - lang: curl
+          label: Fetch help
+          source: |
+            curl -sS https://rdap.cloud.tld.ee/rdap/help | jq .
+      responses:
+        '200':
+          description: The help & terms document.
+          content:
+            application/rdap+json:
+              schema:
+                $ref: '#/components/schemas/Help'
+              examples:
+                anonymous:
+                  summary: Without eeID (no farv1 member)
+                  value:
+                    rdapConformance: ["rdap_level_0"]
+                    lang: en
+                    links:
+                      - value: https://rdap.cloud.tld.ee/rdap/help
+                        rel: self
+                        href: https://rdap.cloud.tld.ee/rdap/help
+                        type: application/rdap+json
+                    notices:
+                      - title: Terms of Service
+                        description:
+                          - This RDAP service provides access to .ee domain registration data.
+                          - Use is subject to the WHOIS Terms and Conditions.
+                        links:
+                          - href: https://www.internet.ee/domains/whois-terms-and-conditions
+                            rel: alternate
+                            type: text/html
+                      - title: Rate Limiting Policy
+                        description:
+                          - >-
+                            This service enforces tiered rate limits. Anonymous callers are
+                            limited by IP address. Authenticated callers are limited by
+                            identity and IP address. Privileged callers are limited by identity
+                            and organisation. When a limit is exceeded the service returns HTTP
+                            429 Too Many Requests with a Retry-After header.
+                      - title: Authentication
+                        description:
+                          - This service supports anonymous queries.
+                          - Authenticated access via eeID is available.
+                      - title: RDAP Conformance
+                        description:
+                          - This service conforms to the RDAP standard (RFC 9083 / RFC 7480).
+                        links:
+                          - href: https://www.rfc-editor.org/rfc/rfc9083
+                            rel: alternate
+                            type: text/html
+                with_eeid:
+                  summary: With eeID enabled (farv1 member present)
+                  value:
+                    rdapConformance: ["rdap_level_0", "farv1"]
+                    lang: en
+                    links:
+                      - value: https://rdap.cloud.tld.ee/rdap/help
+                        rel: self
+                        href: https://rdap.cloud.tld.ee/rdap/help
+                        type: application/rdap+json
+                    farv1_openidcConfiguration:
+                      sessionClientSupported: true
+                      tokenClientSupported: false
+                      dntSupported: false
+                      providerDiscoverySupported: false
+                      issuerIdentifierSupported: true
+                      openidcProviders:
+                        - iss: https://test-auth.eeid.ee/hydra-public/
+                          name: eeID
+                          default: true
+                    notices:
+                      - title: Authentication
+                        description:
+                          - This service supports anonymous queries.
+                          - Authenticated access via eeID is available.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+
+  /rdap/domain/{name}:
+    get:
+      tags: [Domain]
+      summary: Look up a single .ee domain
+      operationId: getDomain
+      description: |
+        Returns the RFC 9083 domain object for an exact `.ee` domain name. The `name` may be
+        an A-label (`xn--nide-loa.ee`) or a U-label / Unicode form (`näide.ee`).
+
+        The selected policy follows `DISCLOSURE_POLICY_ACTIVE_FROM` (planned production
+        activation 2027-01-18). The 2027 examples show public / detailed / privileged field maps
+        above. Privileged requires an active grant AND enabled disclosure, otherwise detailed.
+        Existing examples are retained as legacy until activation. Hidden names keep empty `fn`
+        with `emptyValue`; other withheld fields are omitted with `removal`. Registrar email/label
+        ADR and nameserver IPs are all-tier additions; organization country ADR uses `cc`.
+
+        `GET` also serves `HEAD`. `POST/PUT/PATCH/DELETE` return `405`. A syntactically valid
+        but non-`.ee` name is out of scope and returns `404`.
+      parameters:
+        - $ref: '#/components/parameters/DomainName'
+      x-codeSamples:
+        - lang: curl
+          label: Anonymous lookup
+          source: |
+            curl -sS https://rdap.cloud.tld.ee/rdap/domain/example.ee | jq .
+        - lang: curl
+          label: Authenticated lookup (RDAP API token)
+          source: |
+            curl -sS -H "Authorization: Bearer ${RDAP_API_TOKEN}" \
+              https://rdap.cloud.tld.ee/rdap/domain/example.ee | jq .
+      responses:
+        '200':
+          description: The domain object, filtered to the caller's disclosure tier.
+          headers:
+            Cache-Control:
+              description: Public max-age=0, private, must-revalidate; detailed/privileged private, no-store (both policies).
+              schema: { type: string }
+          content:
+            application/rdap+json:
+              schema:
+                $ref: '#/components/schemas/Domain'
+              examples:
+                policy2027_public_org_closed:
+                  summary: 2027 public — org gates closed, system phone matched
+                  value:
+                    rdapConformance:
+                    - rdap_level_0
+                    - redacted
+                    objectClassName: domain
+                    ldhName: policy-org-closed.ee
+                    status:
+                    - active
+                    entities:
+                    - objectClassName: entity
+                      roles:
+                      - registrant
+                      vcardArray:
+                      - vcard
+                      - - - version
+                          - {}
+                          - text
+                          - '4.0'
+                        - - fn
+                          - {}
+                          - text
+                          - ''
+                        - - kind
+                          - {}
+                          - text
+                          - org
+                    - objectClassName: entity
+                      roles:
+                      - administrative
+                      vcardArray:
+                      - vcard
+                      - - - version
+                          - {}
+                          - text
+                          - '4.0'
+                        - - fn
+                          - {}
+                          - text
+                          - ''
+                        - - kind
+                          - {}
+                          - text
+                          - org
+                    - objectClassName: entity
+                      roles:
+                      - administrative
+                      vcardArray:
+                      - vcard
+                      - - - version
+                          - {}
+                          - text
+                          - '4.0'
+                        - - fn
+                          - {}
+                          - text
+                          - Private Admin
+                        - - kind
+                          - {}
+                          - text
+                          - individual
+                        - - email
+                          - {}
+                          - text
+                          - admin@example.test
+                        - - tel
+                          - {}
+                          - uri
+                          - tel:+372.6111222
+                    - objectClassName: entity
+                      roles:
+                      - technical
+                      vcardArray:
+                      - vcard
+                      - - - version
+                          - {}
+                          - text
+                          - '4.0'
+                        - - fn
+                          - {}
+                          - text
+                          - ''
+                        - - kind
+                          - {}
+                          - text
+                          - org
+                    - objectClassName: entity
+                      roles:
+                      - registrar
+                      vcardArray:
+                      - vcard
+                      - - - version
+                          - {}
+                          - text
+                          - '4.0'
+                        - - fn
+                          - {}
+                          - text
+                          - Example Registrar Ltd
+                        - - email
+                          - {}
+                          - text
+                          - registrar@example.test
+                        - - tel
+                          - {}
+                          - uri
+                          - tel:+372.6000000
+                        - - adr
+                          - label: Example street, Tallinn, 10111
+                          - text
+                          - - ''
+                            - ''
+                            - ''
+                            - ''
+                            - ''
+                            - ''
+                            - ''
+                      links:
+                      - rel: about
+                        href: https://registrar.example.ee
+                    events:
+                    - eventAction: registration
+                      eventDate: '2015-03-14T09:00:00+02:00'
+                    - eventAction: expiration
+                      eventDate: '2026-03-14T00:00:00Z'
+                    nameservers:
+                    - objectClassName: nameserver
+                      ldhName: ns1.example.ee
+                      ipAddresses:
+                        v4:
+                        - 1.1.1.1
+                        v6:
+                        - 2606:4700:4700::1111
+                    - objectClassName: nameserver
+                      ldhName: ns.xn--nide-loa.ee
+                      unicodeName: ns.näide.ee
+                      ipAddresses:
+                        v4:
+                        - 8.8.8.8
+                    secureDNS:
+                      delegationSigned: true
+                      keyData:
+                      - flags: 257
+                        protocol: 3
+                        algorithm: 8
+                        publicKey: AwEAAcabcDEF1234567890publickeyMaterialAAAA
+                      - flags: 256
+                        protocol: 3
+                        algorithm: 13
+                        publicKey: AwEAAbcdEFG0987654321otherKeyMaterialBBBB
+                    links:
+                    - value: https://rdap.cloud.tld.ee/rdap/domain/policy-org-closed.ee
+                      rel: self
+                      href: https://rdap.cloud.tld.ee/rdap/domain/policy-org-closed.ee
+                      type: application/rdap+json
+                    lang: en
+                    redacted:
+                    - name:
+                        type: Registrant Name
+                      postPath: $.entities[?(@.roles[0]=='registrant')].vcardArray[1][?(@[0]=='fn')][3]
+                      method: emptyValue
+                      reason:
+                        description: Registrant name redacted for privacy.
+                    - name:
+                        type: Registrant Organization
+                      prePath: $.entities[?(@.roles[0]=='registrant')].vcardArray[1][?(@[0]=='org')]
+                      method: removal
+                      reason:
+                        description: Registrant Organization is available to authenticated users only.
+                    - name:
+                        type: Registrant Email
+                      prePath: $.entities[?(@.roles[0]=='registrant')].vcardArray[1][?(@[0]=='email')]
+                      method: removal
+                      reason:
+                        description: Registrant email redacted for privacy.
+                    - name:
+                        type: Registrant Phone
+                      prePath: $.entities[?(@.roles[0]=='registrant')].vcardArray[1][?(@[0]=='tel')]
+                      method: removal
+                      reason:
+                        description: Registrant phone redacted for privacy.
+                    - name:
+                        description: Registrant Registry Code
+                      prePath: $.entities[?(@.roles[0]=='registrant')].publicIds
+                      method: removal
+                      reason:
+                        description: Registrant Registry Code is available to authenticated users only.
+                    - name:
+                        description: Registrant Country
+                      prePath: $.entities[?(@.roles[0]=='registrant')].vcardArray[1][?(@[0]=='adr')]
+                      method: removal
+                      reason:
+                        description: Registrant Country is available to authenticated users only.
+                    - name:
+                        description: Registrant Last Changed Date
+                      prePath: $.entities[?(@.roles[0]=='registrant')].events[?(@.eventAction=='last changed')]
+                      method: removal
+                      reason:
+                        description: Registrant last-changed timestamp is available to privileged users only.
+                    - name:
+                        description: Administrative Contact Name
+                      postPath: $.entities[?(@.roles[0]=='administrative')].vcardArray[1][?(@[0]=='fn')][3]
+                      method: emptyValue
+                      reason:
+                        description: Administrative contact name redacted for privacy.
+                    - name:
+                        description: Administrative Contact Email
+                      prePath: $.entities[?(@.roles[0]=='administrative')].vcardArray[1][?(@[0]=='email')]
+                      method: removal
+                      reason:
+                        description: Administrative contact email redacted for privacy.
+                    - name:
+                        description: Administrative Contact Phone
+                      prePath: $.entities[?(@.roles[0]=='administrative')].vcardArray[1][?(@[0]=='tel')]
+                      method: removal
+                      reason:
+                        description: Administrative Contact Phone redacted for privacy.
+                    - name:
+                        description: Administrative Contact Registry Code
+                      prePath: $.entities[?(@.roles[0]=='administrative')].publicIds
+                      method: removal
+                      reason:
+                        description: Administrative Contact Registry Code is available to privileged users only.
+                    - name:
+                        description: Administrative Contact Country
+                      prePath: $.entities[?(@.roles[0]=='administrative')].vcardArray[1][?(@[0]=='adr')]
+                      method: removal
+                      reason:
+                        description: Administrative Contact Country is available to privileged users only.
+                    - name:
+                        description: Administrative Contact Last Changed Date
+                      prePath: $.entities[?(@.roles[0]=='administrative')].events[?(@.eventAction=='last changed')]
+                      method: removal
+                      reason:
+                        description: Administrative contact last-changed timestamp is available to privileged users only.
+                    - name:
+                        type: Tech Name
+                      postPath: $.entities[?(@.roles[0]=='technical')].vcardArray[1][?(@[0]=='fn')][3]
+                      method: emptyValue
+                      reason:
+                        description: Technical contact name redacted for privacy.
+                    - name:
+                        type: Tech Email
+                      prePath: $.entities[?(@.roles[0]=='technical')].vcardArray[1][?(@[0]=='email')]
+                      method: removal
+                      reason:
+                        description: Technical contact email redacted for privacy.
+                    - name:
+                        type: Tech Phone
+                      prePath: $.entities[?(@.roles[0]=='technical')].vcardArray[1][?(@[0]=='tel')]
+                      method: removal
+                      reason:
+                        description: Tech Phone redacted for privacy.
+                    - name:
+                        description: Technical Contact Registry Code
+                      prePath: $.entities[?(@.roles[0]=='technical')].publicIds
+                      method: removal
+                      reason:
+                        description: Technical Contact Registry Code is available to privileged users only.
+                    - name:
+                        description: Technical Contact Country
+                      prePath: $.entities[?(@.roles[0]=='technical')].vcardArray[1][?(@[0]=='adr')]
+                      method: removal
+                      reason:
+                        description: Technical Contact Country is available to privileged users only.
+                    - name:
+                        description: Technical Contact Last Changed Date
+                      prePath: $.entities[?(@.roles[0]=='technical')].events[?(@.eventAction=='last changed')]
+                      method: removal
+                      reason:
+                        description: Technical contact last-changed timestamp is available to privileged users only.
+                    - name:
+                        description: Registrar Last Changed Date
+                      prePath: $.entities[?(@.roles[0]=='registrar')].events[?(@.eventAction=='last changed')]
+                      method: removal
+                      reason:
+                        description: Registrar Last Changed Date is available to privileged users only.
+                    - name:
+                        description: Domain Last Changed Date
+                      prePath: $.events[?(@.eventAction=='last changed')]
+                      method: removal
+                      reason:
+                        description: Domain Last Changed Date is available to authenticated users only.
+                    - name:
+                        description: Out of Zone Date
+                      prePath: $.remarks[?(@.title=='Out of Zone Date')]
+                      method: removal
+                      reason:
+                        description: Out of Zone Date is available to authenticated users only.
+                    - name:
+                        description: Deletion Date
+                      prePath: $.remarks[?(@.title=='Deletion Date')]
+                      method: removal
+                      reason:
+                        description: Deletion Date is available to authenticated users only.
+                    - name:
+                        description: Nameservers Last Changed Date
+                      prePath: $.remarks[?(@.title=='Nameservers Last Changed')]
+                      method: removal
+                      reason:
+                        description: Nameservers Last Changed Date is available to privileged users only.
+                    - name:
+                        description: DNSSEC Last Changed Date
+                      prePath: $.remarks[?(@.title=='DNSSEC Last Changed')]
+                      method: removal
+                      reason:
+                        description: DNSSEC Last Changed Date is available to privileged users only.
+                    notices: []
+                policy2027_detailed_org_closed:
+                  summary: 2027 detailed — org gates closed, system phone matched
+                  value:
+                    rdapConformance:
+                    - rdap_level_0
+                    - redacted
+                    objectClassName: domain
+                    ldhName: policy-org-closed.ee
+                    status:
+                    - active
+                    entities:
+                    - objectClassName: entity
+                      roles:
+                      - registrant
+                      vcardArray:
+                      - vcard
+                      - - - version
+                          - {}
+                          - text
+                          - '4.0'
+                        - - fn
+                          - {}
+                          - text
+                          - Example Org OÜ
+                        - - kind
+                          - {}
+                          - text
+                          - org
+                        - - org
+                          - {}
+                          - text
+                          - Example Org OÜ
+                        - - email
+                          - {}
+                          - text
+                          - registrant@example.ee
+                        - - tel
+                          - {}
+                          - uri
+                          - tel:+372.6112233
+                        - - adr
+                          - cc: EE
+                          - text
+                          - - ''
+                            - ''
+                            - ''
+                            - ''
+                            - ''
+                            - ''
+                            - ''
+                      publicIds:
+                      - type: ee-registry-code
+                        identifier: '12345678'
+                    - objectClassName: entity
+                      roles:
+                      - administrative
+                      vcardArray:
+                      - vcard
+                      - - - version
+                          - {}
+                          - text
+                          - '4.0'
+                        - - fn
+                          - {}
+                          - text
+                          - ''
+                        - - kind
+                          - {}
+                          - text
+                          - org
+                    - objectClassName: entity
+                      roles:
+                      - administrative
+                      vcardArray:
+                      - vcard
+                      - - - version
+                          - {}
+                          - text
+                          - '4.0'
+                        - - fn
+                          - {}
+                          - text
+                          - Private Admin
+                        - - kind
+                          - {}
+                          - text
+                          - individual
+                        - - email
+                          - {}
+                          - text
+                          - admin@example.test
+                        - - tel
+                          - {}
+                          - uri
+                          - tel:+372.6111222
+                    - objectClassName: entity
+                      roles:
+                      - technical
+                      vcardArray:
+                      - vcard
+                      - - - version
+                          - {}
+                          - text
+                          - '4.0'
+                        - - fn
+                          - {}
+                          - text
+                          - Tech One
+                        - - kind
+                          - {}
+                          - text
+                          - org
+                        - - email
+                          - {}
+                          - text
+                          - tech1@example.ee
+                        - - tel
+                          - {}
+                          - uri
+                          - tel:+372.6122222
+                    - objectClassName: entity
+                      roles:
+                      - registrar
+                      vcardArray:
+                      - vcard
+                      - - - version
+                          - {}
+                          - text
+                          - '4.0'
+                        - - fn
+                          - {}
+                          - text
+                          - Example Registrar Ltd
+                        - - email
+                          - {}
+                          - text
+                          - registrar@example.test
+                        - - tel
+                          - {}
+                          - uri
+                          - tel:+372.6000000
+                        - - adr
+                          - label: Example street, Tallinn, 10111
+                          - text
+                          - - ''
+                            - ''
+                            - ''
+                            - ''
+                            - ''
+                            - ''
+                            - ''
+                      links:
+                      - rel: about
+                        href: https://registrar.example.ee
+                    events:
+                    - eventAction: registration
+                      eventDate: '2015-03-14T09:00:00+02:00'
+                    - eventAction: expiration
+                      eventDate: '2026-03-14T00:00:00Z'
+                    - eventAction: last changed
+                      eventDate: '2024-01-02T12:30:00+02:00'
+                    nameservers:
+                    - objectClassName: nameserver
+                      ldhName: ns1.example.ee
+                      ipAddresses:
+                        v4:
+                        - 1.1.1.1
+                        v6:
+                        - 2606:4700:4700::1111
+                    - objectClassName: nameserver
+                      ldhName: ns.xn--nide-loa.ee
+                      unicodeName: ns.näide.ee
+                      ipAddresses:
+                        v4:
+                        - 8.8.8.8
+                    secureDNS:
+                      delegationSigned: true
+                      keyData:
+                      - flags: 257
+                        protocol: 3
+                        algorithm: 8
+                        publicKey: AwEAAcabcDEF1234567890publickeyMaterialAAAA
+                      - flags: 256
+                        protocol: 3
+                        algorithm: 13
+                        publicKey: AwEAAbcdEFG0987654321otherKeyMaterialBBBB
+                    remarks:
+                    - title: Out of Zone Date
+                      description:
+                      - 'Domain is out of the zone: 2026-11-01'
+                    - title: Deletion Date
+                      description:
+                      - 'Domain is scheduled for deletion: 2026-12-01'
+                    links:
+                    - value: https://rdap.cloud.tld.ee/rdap/domain/policy-org-closed.ee
+                      rel: self
+                      href: https://rdap.cloud.tld.ee/rdap/domain/policy-org-closed.ee
+                      type: application/rdap+json
+                    lang: en
+                    redacted:
+                    - name:
+                        description: Registrant Last Changed Date
+                      prePath: $.entities[?(@.roles[0]=='registrant')].events[?(@.eventAction=='last changed')]
+                      method: removal
+                      reason:
+                        description: Registrant last-changed timestamp is available to privileged users only.
+                    - name:
+                        description: Administrative Contact Name
+                      postPath: $.entities[?(@.roles[0]=='administrative')].vcardArray[1][?(@[0]=='fn')][3]
+                      method: emptyValue
+                      reason:
+                        description: Administrative contact name redacted for privacy.
+                    - name:
+                        description: Administrative Contact Email
+                      prePath: $.entities[?(@.roles[0]=='administrative')].vcardArray[1][?(@[0]=='email')]
+                      method: removal
+                      reason:
+                        description: Administrative contact email redacted for privacy.
+                    - name:
+                        description: Administrative Contact Phone
+                      prePath: $.entities[?(@.roles[0]=='administrative')].vcardArray[1][?(@[0]=='tel')]
+                      method: removal
+                      reason:
+                        description: Administrative Contact Phone redacted for privacy.
+                    - name:
+                        description: Administrative Contact Registry Code
+                      prePath: $.entities[?(@.roles[0]=='administrative')].publicIds
+                      method: removal
+                      reason:
+                        description: Administrative Contact Registry Code is available to privileged users only.
+                    - name:
+                        description: Administrative Contact Country
+                      prePath: $.entities[?(@.roles[0]=='administrative')].vcardArray[1][?(@[0]=='adr')]
+                      method: removal
+                      reason:
+                        description: Administrative Contact Country is available to privileged users only.
+                    - name:
+                        description: Administrative Contact Last Changed Date
+                      prePath: $.entities[?(@.roles[0]=='administrative')].events[?(@.eventAction=='last changed')]
+                      method: removal
+                      reason:
+                        description: Administrative contact last-changed timestamp is available to privileged users only.
+                    - name:
+                        description: Technical Contact Registry Code
+                      prePath: $.entities[?(@.roles[0]=='technical')].publicIds
+                      method: removal
+                      reason:
+                        description: Technical Contact Registry Code is available to privileged users only.
+                    - name:
+                        description: Technical Contact Country
+                      prePath: $.entities[?(@.roles[0]=='technical')].vcardArray[1][?(@[0]=='adr')]
+                      method: removal
+                      reason:
+                        description: Technical Contact Country is available to privileged users only.
+                    - name:
+                        description: Technical Contact Last Changed Date
+                      prePath: $.entities[?(@.roles[0]=='technical')].events[?(@.eventAction=='last changed')]
+                      method: removal
+                      reason:
+                        description: Technical contact last-changed timestamp is available to privileged users only.
+                    - name:
+                        description: Registrar Last Changed Date
+                      prePath: $.entities[?(@.roles[0]=='registrar')].events[?(@.eventAction=='last changed')]
+                      method: removal
+                      reason:
+                        description: Registrar Last Changed Date is available to privileged users only.
+                    - name:
+                        description: Nameservers Last Changed Date
+                      prePath: $.remarks[?(@.title=='Nameservers Last Changed')]
+                      method: removal
+                      reason:
+                        description: Nameservers Last Changed Date is available to privileged users only.
+                    - name:
+                        description: DNSSEC Last Changed Date
+                      prePath: $.remarks[?(@.title=='DNSSEC Last Changed')]
+                      method: removal
+                      reason:
+                        description: DNSSEC Last Changed Date is available to privileged users only.
+                    notices: []
+                policy2027_privileged_org_closed:
+                  summary: 2027 privileged — org gates closed, system phone matched
+                  value:
+                    rdapConformance:
+                    - rdap_level_0
+                    objectClassName: domain
+                    ldhName: policy-org-closed.ee
+                    status:
+                    - active
+                    entities:
+                    - objectClassName: entity
+                      roles:
+                      - registrant
+                      vcardArray:
+                      - vcard
+                      - - - version
+                          - {}
+                          - text
+                          - '4.0'
+                        - - fn
+                          - {}
+                          - text
+                          - Example Org OÜ
+                        - - kind
+                          - {}
+                          - text
+                          - org
+                        - - org
+                          - {}
+                          - text
+                          - Example Org OÜ
+                        - - email
+                          - {}
+                          - text
+                          - registrant@example.ee
+                        - - tel
+                          - {}
+                          - uri
+                          - tel:+372.6112233
+                        - - adr
+                          - cc: EE
+                          - text
+                          - - ''
+                            - ''
+                            - ''
+                            - ''
+                            - ''
+                            - ''
+                            - ''
+                      publicIds:
+                      - type: ee-registry-code
+                        identifier: '12345678'
+                      events:
+                      - eventAction: last changed
+                        eventDate: '2024-01-02T12:30:00+02:00'
+                    - objectClassName: entity
+                      roles:
+                      - administrative
+                      vcardArray:
+                      - vcard
+                      - - - version
+                          - {}
+                          - text
+                          - '4.0'
+                        - - fn
+                          - {}
+                          - text
+                          - Admin One
+                        - - kind
+                          - {}
+                          - text
+                          - org
+                        - - email
+                          - {}
+                          - text
+                          - admin1@example.ee
+                        - - tel
+                          - {}
+                          - uri
+                          - tel:+372.6111111
+                        - - adr
+                          - cc: EE
+                          - text
+                          - - ''
+                            - ''
+                            - ''
+                            - ''
+                            - ''
+                            - ''
+                            - ''
+                      publicIds:
+                      - type: ee-registry-code
+                        identifier: '12345679'
+                      events:
+                      - eventAction: last changed
+                        eventDate: '2024-01-03T09:15:00+02:00'
+                    - objectClassName: entity
+                      roles:
+                      - administrative
+                      vcardArray:
+                      - vcard
+                      - - - version
+                          - {}
+                          - text
+                          - '4.0'
+                        - - fn
+                          - {}
+                          - text
+                          - Private Admin
+                        - - kind
+                          - {}
+                          - text
+                          - individual
+                        - - email
+                          - {}
+                          - text
+                          - admin@example.test
+                        - - tel
+                          - {}
+                          - uri
+                          - tel:+372.6111222
+                      events:
+                      - eventAction: last changed
+                        eventDate: '2024-01-05T11:00:00Z'
+                    - objectClassName: entity
+                      roles:
+                      - technical
+                      vcardArray:
+                      - vcard
+                      - - - version
+                          - {}
+                          - text
+                          - '4.0'
+                        - - fn
+                          - {}
+                          - text
+                          - Tech One
+                        - - kind
+                          - {}
+                          - text
+                          - org
+                        - - email
+                          - {}
+                          - text
+                          - tech1@example.ee
+                        - - tel
+                          - {}
+                          - uri
+                          - tel:+372.6122222
+                        - - adr
+                          - cc: EE
+                          - text
+                          - - ''
+                            - ''
+                            - ''
+                            - ''
+                            - ''
+                            - ''
+                            - ''
+                      publicIds:
+                      - type: ee-registry-code
+                        identifier: '12345679'
+                      events:
+                      - eventAction: last changed
+                        eventDate: '2024-01-04T10:20:00+02:00'
+                    - objectClassName: entity
+                      roles:
+                      - registrar
+                      vcardArray:
+                      - vcard
+                      - - - version
+                          - {}
+                          - text
+                          - '4.0'
+                        - - fn
+                          - {}
+                          - text
+                          - Example Registrar Ltd
+                        - - email
+                          - {}
+                          - text
+                          - registrar@example.test
+                        - - tel
+                          - {}
+                          - uri
+                          - tel:+372.6000000
+                        - - adr
+                          - label: Example street, Tallinn, 10111
+                          - text
+                          - - ''
+                            - ''
+                            - ''
+                            - ''
+                            - ''
+                            - ''
+                            - ''
+                      events:
+                      - eventAction: last changed
+                        eventDate: '2024-01-05T10:00:00Z'
+                      links:
+                      - rel: about
+                        href: https://registrar.example.ee
+                    events:
+                    - eventAction: registration
+                      eventDate: '2015-03-14T09:00:00+02:00'
+                    - eventAction: expiration
+                      eventDate: '2026-03-14T00:00:00Z'
+                    - eventAction: last changed
+                      eventDate: '2024-01-02T12:30:00+02:00'
+                    nameservers:
+                    - objectClassName: nameserver
+                      ldhName: ns1.example.ee
+                      ipAddresses:
+                        v4:
+                        - 1.1.1.1
+                        v6:
+                        - 2606:4700:4700::1111
+                    - objectClassName: nameserver
+                      ldhName: ns.xn--nide-loa.ee
+                      unicodeName: ns.näide.ee
+                      ipAddresses:
+                        v4:
+                        - 8.8.8.8
+                    secureDNS:
+                      delegationSigned: true
+                      keyData:
+                      - flags: 257
+                        protocol: 3
+                        algorithm: 8
+                        publicKey: AwEAAcabcDEF1234567890publickeyMaterialAAAA
+                      - flags: 256
+                        protocol: 3
+                        algorithm: 13
+                        publicKey: AwEAAbcdEFG0987654321otherKeyMaterialBBBB
+                    remarks:
+                    - title: Out of Zone Date
+                      description:
+                      - 'Domain is out of the zone: 2026-11-01'
+                    - title: Deletion Date
+                      description:
+                      - 'Domain is scheduled for deletion: 2026-12-01'
+                    - title: Nameservers Last Changed
+                      description:
+                      - 'Nameservers last changed: 2024-01-06T10:00:00Z'
+                    - title: DNSSEC Last Changed
+                      description:
+                      - 'DNSSEC last changed: 2024-01-07T10:00:00Z'
+                    links:
+                    - value: https://rdap.cloud.tld.ee/rdap/domain/policy-org-closed.ee
+                      rel: self
+                      href: https://rdap.cloud.tld.ee/rdap/domain/policy-org-closed.ee
+                      type: application/rdap+json
+                    lang: en
+                    notices:
+                    - title: Privileged Access
+                      description:
+                      - Authorized under an active registry-side grant; approved legal text is required before production enablement.
+                anonymous_natural_person:
+                  summary: Legacy until activation (planned 2027-01-18) — Anonymous tier — natural-person PII redacted
+                  value:
+                    rdapConformance: ["rdap_level_0", "redacted"]
+                    objectClassName: domain
+                    ldhName: kodu.ee
+                    status: [active]
+                    entities:
+                      - objectClassName: entity
+                        roles: [registrant]
+                        vcardArray:
+                          - vcard
+                          - - [version, {}, text, "4.0"]
+                            - [kind, {}, text, individual]
+                      - objectClassName: entity
+                        roles: [administrative]
+                        vcardArray:
+                          - vcard
+                          - - [version, {}, text, "4.0"]
+                            - [kind, {}, text, individual]
+                      - objectClassName: entity
+                        roles: [registrar]
+                        vcardArray:
+                          - vcard
+                          - - [version, {}, text, "4.0"]
+                            - [fn, {}, text, Example Registrar Ltd]
+                            - [tel, {}, uri, "tel:+372.6000000"]
+                        links:
+                          - rel: about
+                            href: https://registrar.example.ee
+                    events:
+                      - eventAction: registration
+                        eventDate: "2018-07-01T10:15:00+03:00"
+                      - eventAction: expiration
+                        eventDate: "2025-07-01T00:00:00Z"
+                      - eventAction: last changed
+                        eventDate: "2023-11-20T08:00:00+02:00"
+                    nameservers:
+                      - objectClassName: nameserver
+                        ldhName: ns1.example.ee
+                      - objectClassName: nameserver
+                        ldhName: ns2.example.ee
+                    secureDNS:
+                      delegationSigned: false
+                    links:
+                      - value: https://rdap.cloud.tld.ee/rdap/domain/kodu.ee
+                        rel: self
+                        href: https://rdap.cloud.tld.ee/rdap/domain/kodu.ee
+                        type: application/rdap+json
+                    lang: en
+                    redacted:
+                      - name: { type: Registrant Name }
+                        prePath: "$.entities[?(@.roles[0]=='registrant')].vcardArray[1][?(@[0]=='fn')]"
+                        method: removal
+                        reason: { description: Registrant name redacted for privacy. }
+                      - name: { type: Registrant Email }
+                        prePath: "$.entities[?(@.roles[0]=='registrant')].vcardArray[1][?(@[0]=='email')]"
+                        method: removal
+                        reason: { description: Registrant email redacted for privacy. }
+                      - name: { type: Registrant Phone }
+                        prePath: "$.entities[?(@.roles[0]=='registrant')].vcardArray[1][?(@[0]=='tel')]"
+                        method: removal
+                        reason: { description: Registrant phone redacted for privacy. }
+                      - name: { type: Administrative and Technical Contact Name and Email }
+                        prePath: "$.entities[?(@.roles[0]=='administrative' || @.roles[0]=='technical')].vcardArray[1][?(@[0]=='fn' || @[0]=='email')]"
+                        method: removal
+                        reason: { description: Administrative and technical contact name and email redacted for privacy. }
+                anonymous_legal_person:
+                  summary: Legacy until activation (planned 2027-01-18) — Anonymous tier — legal-person registrant (org contacts shown), DNSSEC signed
+                  value:
+                    rdapConformance: ["rdap_level_0"]
+                    objectClassName: domain
+                    ldhName: xn--nide-loa.ee
+                    unicodeName: näide.ee
+                    status: [active]
+                    entities:
+                      - objectClassName: entity
+                        roles: [registrant]
+                        vcardArray:
+                          - vcard
+                          - - [version, {}, text, "4.0"]
+                            - [fn, {}, text, Example Org OÜ]
+                            - [kind, {}, text, org]
+                            - [org, {}, text, Example Org OÜ]
+                            - [email, {}, text, registrant@example.ee]
+                            - [tel, {}, uri, "tel:+372.6112233"]
+                        publicIds:
+                          - { type: ee-registry-code, identifier: "12345678" }
+                      - objectClassName: entity
+                        roles: [registrar]
+                        vcardArray:
+                          - vcard
+                          - - [version, {}, text, "4.0"]
+                            - [fn, {}, text, Example Registrar Ltd]
+                            - [tel, {}, uri, "tel:+372.6000000"]
+                        links:
+                          - rel: about
+                            href: https://registrar.example.ee
+                    events:
+                      - eventAction: registration
+                        eventDate: "2015-03-14T09:00:00+02:00"
+                      - eventAction: expiration
+                        eventDate: "2026-03-14T00:00:00Z"
+                      - eventAction: last changed
+                        eventDate: "2024-01-02T12:30:00+02:00"
+                    nameservers:
+                      - objectClassName: nameserver
+                        ldhName: ns1.example.ee
+                      - objectClassName: nameserver
+                        ldhName: ns.xn--nide-loa.ee
+                        unicodeName: ns.näide.ee
+                    secureDNS:
+                      delegationSigned: true
+                      keyData:
+                        - { flags: 257, protocol: 3, algorithm: 8, publicKey: AwEAAcabcDEF1234567890publickeyMaterialAAAA }
+                    links:
+                      - value: https://rdap.cloud.tld.ee/rdap/domain/xn--nide-loa.ee
+                        rel: self
+                        href: https://rdap.cloud.tld.ee/rdap/domain/xn--nide-loa.ee
+                        type: application/rdap+json
+                    lang: en
+                authenticated:
+                  summary: Legacy until activation (planned 2027-01-18) — Authenticated tier — registrant contact disclosed
+                  value:
+                    rdapConformance: ["rdap_level_0", "redacted"]
+                    objectClassName: domain
+                    ldhName: kodu.ee
+                    status: [active]
+                    entities:
+                      - objectClassName: entity
+                        roles: [registrant]
+                        vcardArray:
+                          - vcard
+                          - - [version, {}, text, "4.0"]
+                            - [fn, {}, text, Jaan Tamm]
+                            - [kind, {}, text, individual]
+                            - [email, {}, text, jaan@example.ee]
+                            - [tel, {}, uri, "tel:+372.5551234"]
+                      - objectClassName: entity
+                        roles: [administrative]
+                        vcardArray:
+                          - vcard
+                          - - [version, {}, text, "4.0"]
+                            - [kind, {}, text, individual]
+                    events:
+                      - eventAction: registration
+                        eventDate: "2018-07-01T10:15:00+03:00"
+                      - eventAction: expiration
+                        eventDate: "2025-07-01T00:00:00Z"
+                    nameservers:
+                      - objectClassName: nameserver
+                        ldhName: ns1.example.ee
+                    secureDNS:
+                      delegationSigned: false
+                    links:
+                      - value: https://rdap.cloud.tld.ee/rdap/domain/kodu.ee
+                        rel: self
+                        href: https://rdap.cloud.tld.ee/rdap/domain/kodu.ee
+                        type: application/rdap+json
+                    lang: en
+                    redacted:
+                      - name: { type: Administrative and Technical Contact Name and Email }
+                        prePath: "$.entities[?(@.roles[0]=='administrative' || @.roles[0]=='technical')].vcardArray[1][?(@[0]=='fn' || @[0]=='email')]"
+                        method: removal
+                        reason: { description: Administrative and technical contact name and email redacted for privacy. }
+                privileged:
+                  summary: Legacy until activation (planned 2027-01-18) — Privileged tier — unmasked contacts, no redaction, legal-basis notice
+                  value:
+                    rdapConformance: ["rdap_level_0"]
+                    objectClassName: domain
+                    ldhName: kodu.ee
+                    status: [active]
+                    entities:
+                      - objectClassName: entity
+                        roles: [registrant]
+                        vcardArray:
+                          - vcard
+                          - - [version, {}, text, "4.0"]
+                            - [fn, {}, text, Jaan Tamm]
+                            - [kind, {}, text, individual]
+                            - [email, {}, text, jaan@example.ee]
+                            - [tel, {}, uri, "tel:+372.5551234"]
+                      - objectClassName: entity
+                        roles: [administrative]
+                        vcardArray:
+                          - vcard
+                          - - [version, {}, text, "4.0"]
+                            - [fn, {}, text, Mari Maasikas]
+                            - [kind, {}, text, individual]
+                            - [email, {}, text, mari@example.ee]
+                            - [tel, {}, uri, "tel:+372.5559876"]
+                    events:
+                      - eventAction: registration
+                        eventDate: "2018-07-01T07:15:00Z"
+                      - eventAction: expiration
+                        eventDate: "2025-07-01T00:00:00Z"
+                      - eventAction: last changed
+                        eventDate: "2023-11-20T06:00:00Z"
+                    nameservers:
+                      - objectClassName: nameserver
+                        ldhName: ns1.example.ee
+                    secureDNS:
+                      delegationSigned: true
+                      keyData:
+                        - { flags: 257, protocol: 3, algorithm: 8, publicKey: AwEAAcabcDEFtest }
+                    links:
+                      - value: https://rdap.cloud.tld.ee/rdap/domain/kodu.ee
+                        rel: self
+                        href: https://rdap.cloud.tld.ee/rdap/domain/kodu.ee
+                        type: application/rdap+json
+                    lang: en
+                    notices:
+                      - title: Privileged Access
+                        description:
+                          - >-
+                            This response was produced under an active authorisation grant and
+                            discloses data fields not available to anonymous or authenticated
+                            callers. (Legal-basis text pending sign-off — placeholder.)
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /rdap/nameserver/{name}:
+    get:
+      tags: [Optional lookups]
+      summary: Look up a nameserver (not currently implemented)
+      operationId: getNameserver
+      description: |
+        **Not currently implemented** — the `.ee` service currently serves domain lookups
+        only; nameserver lookups return `501 Not Implemented` for every method. Reserved for a
+        future release.
+      parameters:
+        - name: name
+          in: path
+          required: true
+          description: The nameserver host name (A-label).
+          schema: { type: string }
+          example: ns1.example.ee
+      responses:
+        '501':
+          $ref: '#/components/responses/NotImplemented'
+
+  /rdap/entity/{handle}:
+    get:
+      tags: [Optional lookups]
+      summary: Look up an entity / registrar (not currently implemented)
+      operationId: getEntity
+      description: |
+        **Not currently implemented** — the `.ee` service currently serves domain lookups
+        only; entity lookups return `501 Not Implemented` for every method. Reserved for a
+        future release.
+      parameters:
+        - name: handle
+          in: path
+          required: true
+          description: The entity handle (registrar code).
+          schema: { type: string }
+          example: REG-001
+      responses:
+        '501':
+          $ref: '#/components/responses/NotImplemented'
+
+  /rdap/domains:
+    get:
+      tags: [Optional lookups]
+      summary: Domain search (optional, disabled by default)
+      operationId: searchDomains
+      description: |
+        Searches domains by name pattern (RFC 9082 §3.2.1 / RFC 9083 §8). **Optional
+        endpoint, gated by a server feature flag that is OFF by default** — unless the operator
+        has enabled it, this path returns `501 Not Implemented` for every method.
+
+        Each result reuses the exact per-domain shape of `GET /rdap/domain/{name}` (filtered
+        to the caller's disclosure tier) and links to its own exact-lookup URL. If the result
+        set exceeds the server maximum it is shortened and a §9 truncation notice is appended;
+        the response never reveals a total-match count.
+
+        Pattern rules: one `*`, only at the end; at least 2 characters before it; `.ee` names
+        only (`exa*` and `exa*.ee` are the same). A leading or inner `*` answers `422`; any other
+        malformed pattern answers `400`. At most 100 results (`RDAP_DOMAIN_SEARCH_MAX_RESULTS`).
+        Results never go above the detailed tier. `nsLdhName` / `nsIp` searches answer `501`.
+      parameters:
+        - name: name
+          in: query
+          required: true
+          description: The domain name search pattern, with an optional trailing `*`.
+          schema: { type: string }
+          example: exam*.ee
+      responses:
+        '200':
+          description: The search-result set.
+          content:
+            application/rdap+json:
+              schema: { $ref: '#/components/schemas/DomainSearchResults' }
+              example:
+                rdapConformance: ["rdap_level_0"]
+                notices:
+                  - title: Search results truncated
+                    type: result set truncated due to excessive load
+                    description:
+                      - The result set exceeded the server maximum and was shortened.
+                      - Narrow the search pattern to retrieve more specific results.
+                domainSearchResults:
+                  - objectClassName: domain
+                    ldhName: example.ee
+                    status: [active]
+                    links:
+                      - value: https://rdap.cloud.tld.ee/rdap/domain/example.ee
+                        rel: self
+                        href: https://rdap.cloud.tld.ee/rdap/domain/example.ee
+                        type: application/rdap+json
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '501':
+          $ref: '#/components/responses/NotImplemented'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /:
+    get:
+      tags: [Authentication]
+      summary: Human entry point (the eeID surface)
+      operationId: root
+      security:
+        - {}
+      description: |
+        The site root serves the human-facing ".ee RDAP" page — the same server-rendered
+        eeID surface as `GET /rdap/farv1_session/login`: a **Log in with eeID** button and a
+        domain-lookup box. This is the front door for a person who types the bare hostname.
+        (Programmatic clients use `/rdap/help` and the JSON endpoints directly.)
+      responses:
+        '200':
+          description: The ".ee RDAP" HTML surface with the Log-in control.
+          content:
+            text/html: {}
+
+  /rdap/farv1_session/login:
+    get:
+      tags: [Authentication]
+      summary: eeID login surface (browser)
+      operationId: sessionLogin
+      security:
+        - {}
+      description: |
+        The human-facing eeID login surface (RFC 9560 `farv1`, session-oriented mode). Open
+        this in a browser and sign in with eeID. On success the callback
+        (`/rdap/farv1_session/callback`, the registered OpenID Connect `redirect_uri`,
+        handled by the OmniAuth middleware) validates the eeID login, establishes a browser
+        session, and — proving that login — **mints an RDAP API token and renders it exactly
+        once** on the token page, with a ready-to-copy example:
+
+        ```
+        curl -sS -H "Authorization: Bearer <rdap-api-token>" \
+          https://rdap.cloud.tld.ee/rdap/domain/<name>.ee | jq .
+        ```
+
+        The eeID `id_token` itself is never shown, never used as a Bearer credential, and
+        never persisted — RDAP hands back its OWN opaque token instead. The raw token is not
+        retrievable after this page; mint more, list, and revoke them via the endpoints below.
+      responses:
+        '200':
+          description: The eeID login HTML surface (when not yet signed in).
+          content:
+            text/html: {}
+
+  /rdap/farv1_session/token:
+    post:
+      tags: [Authentication]
+      summary: Mint another RDAP API token
+      operationId: sessionMintToken
+      description: |
+        Mints an additional RDAP API token for the signed-in caller and renders it **once**.
+        Requires the browser session established at login (an anonymous caller is redirected
+        to the login surface). Choose the token **class** — `session` (~8 h, the default) or
+        `machine` (~90 d, for scripts / CI) — and an optional free-text `label`.
+
+        A `machine` token is issued only within **10 minutes** of the eeID sign-in, and one person
+        holds at most **5** machine tokens (a slot frees when a token expires, or when it is revoked
+        and was requested more than an hour ago). Otherwise the answer is a `403` page that says
+        why and offers a fresh sign-in or the token list.
+      requestBody:
+        required: false
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                token_class:
+                  type: string
+                  enum: [session, machine]
+                  default: session
+                label:
+                  type: string
+                  description: Optional free-text label to recognise the token later.
+      responses:
+        '200':
+          description: The one-shot token page (HTML) showing the freshly minted raw token.
+          content:
+            text/html: {}
+        '302':
+          description: >-
+            The caller is not signed in (redirect to the login surface), or a transient
+            registry-side error prevented the mint (redirect back to the login surface with a
+            "temporarily unavailable" alert). The endpoint never returns a raw 5xx.
+        '403':
+          description: >-
+            Machine token not issued: the sign-in is older than 10 minutes, the cap of 5 machine
+            tokens is reached, or the active tokens could not be counted (HTML page, no token).
+          content:
+            text/html: {}
+
+  /rdap/farv1_session/tokens:
+    get:
+      tags: [Authentication]
+      summary: List and manage the caller's tokens
+      operationId: sessionListTokens
+      description: |
+        Lists the signed-in caller's OWN tokens — metadata only (class, label, a short hash
+        id, issue / expiry / last-used timestamps), **never** a raw token — each with a revoke
+        control. Scoped to the caller's own subject. Anonymous callers are redirected to the
+        login surface.
+      responses:
+        '200':
+          description: The token-management page (HTML).
+          content:
+            text/html: {}
+        '302':
+          description: >-
+            The caller is not signed in (redirect to the login surface), or a transient
+            registry-side error prevented listing (redirect back with a "temporarily
+            unavailable" alert). The endpoint never returns a raw 5xx.
+
+  /rdap/farv1_session/tokens/revoke:
+    post:
+      tags: [Authentication]
+      summary: Revoke one of the caller's tokens
+      operationId: sessionRevokeToken
+      description: |
+        Revokes a single token by its hash id — but only if it belongs to the caller (a
+        subject can never revoke another subject's token). Revoking one token leaves the
+        caller's other tokens valid. Idempotent.
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                token_hash:
+                  type: string
+                  description: The keyed-HMAC hash id of the caller's token to revoke.
+              required: [token_hash]
+      responses:
+        '302':
+          description: >-
+            Redirect back to the token-management page with a confirmation flash (or, on a
+            transient registry-side error, back to the login surface with a "temporarily
+            unavailable" alert). The endpoint never returns a raw 5xx.
+
+  /rdap/farv1_session/tokens/revoke_all:
+    post:
+      tags: [Authentication]
+      summary: Revoke ALL of the caller's tokens
+      operationId: sessionRevokeAllTokens
+      description: |
+        Revokes every token the signed-in caller holds (the self "kill-all"), scoped to the
+        caller's own subject. Use after a suspected leak.
+      responses:
+        '302':
+          description: >-
+            Redirect back to the token-management page with a confirmation flash (or, on a
+            transient registry-side error, back to the login surface with a "temporarily
+            unavailable" alert). The endpoint never returns a raw 5xx.
+
+  /rdap/farv1_session/status:
+    get:
+      tags: [Authentication]
+      summary: Current session state (RFC 9560 §5.3)
+      operationId: sessionStatus
+      description: |
+        Reports the browser session state as an RDAP `farv1_session` object: the eeID issuer and,
+        for an active session, `sessionInfo` (`tokenRefresh` and, when eeID sent it,
+        `tokenExpiration` in seconds). No name or personal code is returned. Available where the
+        operator has switched the farv1 flow on (`RDAP_FARV1_ENABLED`); otherwise `404`.
+      responses:
+        '200':
+          description: An active session.
+          content:
+            application/rdap+json:
+              example:
+                rdapConformance: ["rdap_level_0", "farv1"]
+                lang: en
+                farv1_session:
+                  iss: https://test-auth.eeid.ee/hydra-public/
+                  sessionInfo: { tokenExpiration: 3412, tokenRefresh: false }
+        '401':
+          description: The session has expired or has ended ("Log in again").
+        '409':
+          description: No session is active ("No session is active.").
+        '503':
+          description: The session state cannot be verified at the moment.
+
+  /rdap/farv1_session/refresh:
+    get:
+      tags: [Authentication]
+      summary: Refresh the session (RFC 9560 §5.4)
+      operationId: sessionRefresh
+      description: |
+        For an active session: when eeID supports token refresh and the session holds an eeID
+        refresh token, the eeID token is refreshed; otherwise only the local RDAP session idle
+        clock is extended. A `Session Refresh` notice says which happened. A failed eeID refresh
+        answers an RDAP error and does not extend the session. Same `401`/`409`/`503` as `status`
+        for a session that is not active.
+      responses:
+        '200':
+          description: Session state after refresh, with a `Session Refresh` notice.
+          content:
+            application/rdap+json:
+              example:
+                rdapConformance: ["rdap_level_0", "farv1"]
+                lang: en
+                notices:
+                  - title: Session Refresh
+                    description: ["The OP does not support token refresh; only the local RDAP session was extended."]
+                farv1_session:
+                  iss: https://test-auth.eeid.ee/hydra-public/
+                  sessionInfo: { tokenRefresh: false }
+        '401':
+          description: The session has expired, or the eeID refresh was refused.
+        '409':
+          description: No session is active.
+        '503':
+          description: The session state cannot be verified at the moment.
+
+  /rdap/farv1_session/logout:
+    get:
+      tags: [Authentication]
+      summary: Sign out — confirmation page or RDAP-client logout (RFC 9560 §5.5)
+      operationId: sessionLogout
+      description: |
+        **Browser** (no `Accept: application/rdap+json`): shows a confirmation page with a
+        **Log out** button and changes nothing; the button sends the `POST` below.
+
+        **RDAP client** (`Accept: application/rdap+json`): ends the active session, revokes the
+        token issued at that login and answers `200` with a `Logout Result` notice. Same
+        `401`/`409` as `status` for a session that is not active; `503` when the logout could not
+        be confirmed (nothing was changed, retry).
+      responses:
+        '200':
+          description: Confirmation page (browser) or the logout result (RDAP client).
+          content:
+            text/html: {}
+            application/rdap+json: {}
+        '401':
+          description: The session has expired or has ended.
+        '409':
+          description: No session is active.
+        '503':
+          description: The logout was not confirmed; the session and its token are unchanged.
+    post:
+      tags: [Authentication]
+      summary: Sign out (browser form)
+      operationId: sessionLogoutPost
+      description: |
+        The CSRF-protected form behind the **Log out** button. Ends the browser session, revokes
+        the RDAP API token issued at that login, and — when eeID advertises an
+        `end_session_endpoint` — continues to eeID logout; otherwise back to the login page.
+        If that token could not be revoked, a page says so and shows when it expires.
+      responses:
+        '302':
+          description: Redirect to the eeID end-session endpoint or back to the login surface.
+        '200':
+          description: The session ended, but the login's API token could not be revoked (HTML page).
+          content:
+            text/html: {}
+        '503':
+          description: The logout was not confirmed; the session is kept so the user can retry (HTML page).
+          content:
+            text/html: {}
+
+  /up:
+    get:
+      tags: [Operations]
+      summary: Health check (non-RDAP)
+      operationId: health
+      security:
+        - {}
+      description: Liveness probe — checks database and Redis reachability. Not an RDAP endpoint.
+      responses:
+        '200':
+          description: Service healthy.
+        '503':
+          description: A dependency (database or Redis) is unavailable.
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: >-
+        An **RDAP-issued API token** (an opaque string — not a JWT) minted after
+        eeID login and shown once on the token page. Optional: when present
+        and active it elevates the response to the detailed tier, and to the privileged
+        tier if an active registry grant exists for the token's subject. A presented token that
+        is unknown, expired, revoked or malformed is refused with `401`.
+    basicAuth:
+      type: http
+      scheme: basic
+      description: >-
+        The same RDAP-issued API token sent as the **password** of HTTP Basic authentication; the
+        user name is ignored. For clients that only support Basic. Refused (`401`) when a browser
+        sends it from another web site (`Sec-Fetch-Site: cross-site`).
+
+  parameters:
+    DomainName:
+      name: name
+      in: path
+      required: true
+      description: The `.ee` domain name, as an A-label (`xn--nide-loa.ee`) or U-label (`näide.ee`).
+      schema:
+        type: string
+      example: example.ee
+
+  responses:
+    BadRequest:
+      description: Malformed domain name or search pattern.
+      content:
+        application/rdap+json:
+          schema: { $ref: '#/components/schemas/RdapError' }
+          example:
+            rdapConformance: ["rdap_level_0"]
+            lang: en
+            errorCode: 400
+            title: Bad Request
+            description: ["The requested domain name is not valid."]
+    Unauthorized:
+      description: |
+        A presented credential is not valid (unknown, expired or revoked token), the
+        `Authorization` header is malformed or has no token, or the browser session has
+        expired. Carries `WWW-Authenticate` with `Bearer` (plus `error="invalid_token"` for a
+        rejected token) and `Basic` challenges. Never answered as anonymous: remove the header to
+        query anonymously.
+      headers:
+        WWW-Authenticate:
+          schema: { type: string }
+          example: 'Bearer realm="rdap.cloud.tld.ee", error="invalid_token", Basic realm="rdap.cloud.tld.ee", charset="UTF-8"'
+      content:
+        application/rdap+json:
+          schema: { $ref: '#/components/schemas/RdapError' }
+          example:
+            rdapConformance: ["rdap_level_0"]
+            lang: en
+            errorCode: 401
+            title: Unauthorized
+            description: ["The presented credential is not valid."]
+    UnprocessableContent:
+      description: A search pattern with a `*` that is not at the end.
+      content:
+        application/rdap+json:
+          schema: { $ref: '#/components/schemas/RdapError' }
+          example:
+            rdapConformance: ["rdap_level_0"]
+            lang: en
+            errorCode: 422
+            title: Unprocessable Content
+            description: ["Only a trailing wildcard is supported in search patterns."]
+    ServiceUnavailable:
+      description: |
+        Temporarily unavailable: the registry could not be reached while a presented token was
+        checked, or the rate-limit store is down. Carries `Retry-After` (30 seconds). Requests
+        without a credential are not affected by a registry outage.
+      headers:
+        Retry-After:
+          schema: { type: string }
+          example: "30"
+      content:
+        application/rdap+json:
+          schema: { $ref: '#/components/schemas/RdapError' }
+          example:
+            rdapConformance: ["rdap_level_0"]
+            lang: en
+            errorCode: 503
+            title: Service Unavailable
+            description: ["The credential cannot be checked right now. Try again later."]
+    NotFound:
+      description: |
+        Not found / out of scope. Returned for an unknown record **or** a syntactically valid
+        but non-`.ee` (out-of-scope) exact lookup. The message is generic and never reveals
+        whether a specific record exists.
+      content:
+        application/rdap+json:
+          schema: { $ref: '#/components/schemas/RdapError' }
+          example:
+            rdapConformance: ["rdap_level_0"]
+            lang: en
+            errorCode: 404
+            title: Not Found
+            description: ["The requested object does not exist."]
+    MethodNotAllowed:
+      description: The HTTP method is not allowed on this path (only `GET`/`HEAD` are).
+      content:
+        application/rdap+json:
+          schema: { $ref: '#/components/schemas/RdapError' }
+          example:
+            rdapConformance: ["rdap_level_0"]
+            lang: en
+            errorCode: 405
+            title: Method Not Allowed
+            description: ["The HTTP method is not allowed for this resource."]
+    TooManyRequests:
+      description: Rate limit exceeded. Carries a `Retry-After` header (RFC 6585 §4).
+      headers:
+        Retry-After:
+          description: Seconds (or an HTTP-date) until the caller may retry.
+          schema: { type: string }
+          example: "1"
+      content:
+        application/rdap+json:
+          schema: { $ref: '#/components/schemas/RdapError' }
+          example:
+            rdapConformance: ["rdap_level_0"]
+            lang: en
+            errorCode: 429
+            title: Too Many Requests
+            description: ["Request rate limit exceeded. Please slow down and retry after 1 second(s)."]
+    NotImplemented:
+      description: |
+        Not implemented. Returned for the **entity** and **nameserver** lookups (their data is
+        inside the domain answer), for **domain search** when it is switched off and for
+        `nsLdhName` / `nsIp` searches, for `/nameservers` and `/entities`, and for the
+        unimplemented query types `autnum` and `ip`.
+      content:
+        application/rdap+json:
+          schema: { $ref: '#/components/schemas/RdapError' }
+          example:
+            rdapConformance: ["rdap_level_0"]
+            lang: en
+            errorCode: 501
+            title: Not Implemented
+            description: ["This RDAP query type is not supported."]
+  schemas:
+    RdapConformance:
+      type: array
+      items: { type: string }
+      description: RDAP extension identifiers supported by the response.
+      example: ["rdap_level_0"]
+
+    Link:
+      type: object
+      description: An RFC 8288 web link.
+      properties:
+        value: { type: string, format: uri }
+        rel: { type: string, example: self }
+        href: { type: string, format: uri }
+        type: { type: string, example: application/rdap+json }
+
+    Notice:
+      type: object
+      properties:
+        title: { type: string }
+        type:
+          type: string
+          description: Present on machine-typed notices (e.g. a truncation notice).
+        description:
+          type: array
+          items: { type: string }
+        links:
+          type: array
+          items: { $ref: '#/components/schemas/Link' }
+
+    Event:
+      type: object
+      properties:
+        eventAction:
+          type: string
+          description: e.g. `registration`, `expiration`, `last changed`.
+        eventDate: { type: string, format: date-time }
+
+    VcardArray:
+      type: array
+      description: >-
+        A jCard (RFC 7095): the two-element array `["vcard", [ [property, params, type,
+        value], ... ]]`. Withheld names retain empty fn; other withheld properties are removed.
+        2027 organization-country ADR uses cc; registrar formatted ADR uses label, each with seven empty components.
+      example:
+        - vcard
+        - - [version, {}, text, "4.0"]
+          - [fn, {}, text, Example Org OÜ]
+          - [kind, {}, text, org]
+
+    Entity:
+      type: object
+      properties:
+        objectClassName: { type: string, example: entity }
+        roles:
+          type: array
+          items: { type: string }
+          description: e.g. `registrant`, `administrative`, `technical`, `registrar`.
+        vcardArray: { $ref: '#/components/schemas/VcardArray' }
+        publicIds:
+          type: array
+          description: >-
+            2027 org registrant code at detailed/privileged; org contact codes privileged-only.
+            Legacy org registrant codes remain public until activation.
+          items:
+            type: object
+            properties:
+              type: { type: string, example: ee-registry-code }
+              identifier: { type: string }
+        events:
+          type: array
+          description: Entity last changed from blob timestamps, privileged-only under 2027.
+          items: { $ref: '#/components/schemas/Event' }
+        links:
+          type: array
+          items: { $ref: '#/components/schemas/Link' }
+
+    Nameserver:
+      type: object
+      description: >-
+        A nameserver embedded in a domain. Legacy is hostname-only. From 2027 activation,
+        nameserver_records supplies ipAddresses.v4/v6 at every tier; empty families are omitted.
+        Older blobs fall back to hostnames without ipAddresses.
+      properties:
+        objectClassName: { type: string, example: nameserver }
+        ldhName: { type: string, example: ns1.example.ee }
+        unicodeName: { type: string }
+        ipAddresses:
+          type: object
+          properties:
+            v4: { type: array, items: { type: string, format: ipv4 } }
+            v6: { type: array, items: { type: string, format: ipv6 } }
+
+    SecureDNS:
+      type: object
+      description: >-
+        DNSSEC delegation data: `keyData` from the DNSKEY records and, when the registry record
+        carries DS records, `dsData`. With DS records present, `delegationSigned` follows them.
+      properties:
+        delegationSigned: { type: boolean }
+        keyData:
+          type: array
+          items:
+            type: object
+            properties:
+              flags: { type: integer, example: 257 }
+              protocol: { type: integer, example: 3 }
+              algorithm: { type: integer, example: 8 }
+              publicKey: { type: string }
+        dsData:
+          type: array
+          items:
+            type: object
+            properties:
+              keyTag: { type: integer, example: 46448 }
+              algorithm: { type: integer, example: 8 }
+              digestType: { type: integer, example: 2 }
+              digest: { type: string }
+
+    Redaction:
+      type: object
+      description: >-
+        An RFC 9537 redaction record describing a withheld field. Emitted only on domain
+        responses below the privileged tier; when the array is non-empty the response's
+        `rdapConformance` also carries the "redacted" token (search aggregates across rows).
+        2027 categories add Registrant Organization, registry code/country, administrative and
+        technical phones/codes/countries, domain/registrar last changed, Out of Zone Date,
+        Deletion Date, Nameservers Last Changed Date and DNSSEC Last Changed Date. A category
+        absent in source is never declared; inactive public/detailed shapes have no redacted.
+        Names use emptyValue/postPath; other categories use removal/prePath.
+      properties:
+        name:
+          type: object
+          description: >-
+            Identifies the redacted field: either `type` (a string from the IANA RDAP JSON
+            Values / redacted-name registry) or `description` (free text). Exactly one is
+            present.
+          properties:
+            type: { type: string, description: A registered redacted-name string. }
+            description: { type: string, description: Free-text name when no registry string applies. }
+        prePath:
+          type: string
+          description: >-
+            JSONPath to the redacted member, present with `method: removal` (the member is
+            absent from the response).
+        postPath:
+          type: string
+          description: >-
+            JSONPath to the emptied member, present with `method: emptyValue` (the member is
+            present but its value has been cleared).
+        method:
+          type: string
+          enum: [removal, emptyValue]
+          example: removal
+        reason:
+          type: object
+          properties:
+            description: { type: string }
+
+    Domain:
+      type: object
+      description: An RFC 9083 §5.3 domain object, filtered to the caller's disclosure tier.
+      properties:
+        rdapConformance: { $ref: '#/components/schemas/RdapConformance' }
+        objectClassName: { type: string, example: domain }
+        ldhName: { type: string, example: example.ee }
+        unicodeName: { type: string, description: Present for IDN names. }
+        status:
+          type: array
+          items: { type: string }
+          description: The `.ee` status values mapped to the RDAP vocabulary, e.g. `active`.
+        entities:
+          type: array
+          items: { $ref: '#/components/schemas/Entity' }
+        events:
+          type: array
+          items: { $ref: '#/components/schemas/Event' }
+        nameservers:
+          type: array
+          items: { $ref: '#/components/schemas/Nameserver' }
+        secureDNS: { $ref: '#/components/schemas/SecureDNS' }
+        links:
+          type: array
+          items: { $ref: '#/components/schemas/Link' }
+        lang: { type: string, example: en }
+        notices:
+          type: array
+          description: Present on the privileged tier (the Privileged Access notice).
+          items: { $ref: '#/components/schemas/Notice' }
+        redacted:
+          type: array
+          description: Present when fields were withheld (anonymous / authenticated tiers).
+          items: { $ref: '#/components/schemas/Redaction' }
+
+    DomainSearchResults:
+      type: object
+      properties:
+        rdapConformance: { $ref: '#/components/schemas/RdapConformance' }
+        notices:
+          type: array
+          items: { $ref: '#/components/schemas/Notice' }
+        domainSearchResults:
+          type: array
+          items: { $ref: '#/components/schemas/Domain' }
+
+    Help:
+      type: object
+      properties:
+        rdapConformance: { $ref: '#/components/schemas/RdapConformance' }
+        lang: { type: string, example: en }
+        links:
+          type: array
+          items: { $ref: '#/components/schemas/Link' }
+        farv1_openidcConfiguration:
+          type: object
+          description: RFC 9560 federated-authentication configuration. Present only when eeID is enabled.
+          properties:
+            sessionClientSupported: { type: boolean }
+            tokenClientSupported: { type: boolean }
+            dntSupported: { type: boolean }
+            providerDiscoverySupported: { type: boolean }
+            issuerIdentifierSupported: { type: boolean }
+            openidcProviders:
+              type: array
+              items:
+                type: object
+                properties:
+                  iss: { type: string, format: uri }
+                  name: { type: string, example: eeID }
+                  default: { type: boolean }
+        notices:
+          type: array
+          items: { $ref: '#/components/schemas/Notice' }
+
+    RdapError:
+      type: object
+      description: The shared RFC 9083 §6 error document used by every error response.
+      properties:
+        rdapConformance: { $ref: '#/components/schemas/RdapConformance' }
+        lang: { type: string, example: en }
+        errorCode: { type: integer, example: 404 }
+        title: { type: string, example: Not Found }
+        description:
+          type: array
+          items: { type: string }
