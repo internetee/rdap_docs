@@ -3,12 +3,15 @@ info:
   title: .ee RDAP API
   version: 1.0.0
   description: |
-    # Registration Data Access Protocol (RDAP) for `.ee`
-
     This is the Registration Data Access Protocol service for the `.ee` top-level domain,
     operated by the Estonian Internet Foundation (EIS / Internet Eesti). RDAP is the
     IETF successor to the legacy WHOIS protocol: a RESTful, JSON-over-HTTPS interface for
-    looking up registration data.
+    looking up registration data — who the registrar is, when a domain was registered and
+    expires, its status, nameservers and DNSSEC, and the registrant and contact data that may
+    be shown to **you**.
+
+    Use of the service is subject to the
+    [WHOIS Terms and Conditions](https://www.internet.ee/domains/whois-terms-and-conditions).
 
     The service implements:
 
@@ -20,22 +23,87 @@ info:
     | **RFC 9537** | Redacted fields in RDAP (the `redacted[]` array + `redacted` conformance) |
     | **RFC 9560** | `farv1` Federated Authentication for RDAP (eeID OpenID Connect) |
 
-    ## Media type
+    # Getting started
 
-    Every RDAP response is served as **`application/rdap+json`**. Each body carries the
-    envelope members `rdapConformance` (`["rdap_level_0"]`, plus `"redacted"` on a domain
-    response whose `redacted[]` array is non-empty, and plus `"farv1"` on `/rdap/help` when
-    eeID is enabled) and `lang` (`"en"`); successful object responses also carry a `notices`
-    array.
+    All queries go under a base URL that ends in `/rdap`:
 
-    ## Differentiated disclosure (privacy model)
+    | Environment | Base URL |
+    |-------------|----------|
+    | Production | not launched yet; the address will be announced (planned: `https://rdap.internet.ee/rdap`) |
+    | Staging (EIS test data) | `https://rdap.cloud.tld.ee/rdap` |
 
-    `.ee` registration data contains personal data. What a caller sees depends on **who they
-    are**, in three tiers:
+    No sign-up is needed for public data:
 
-    Production activation is planned for **2027-01-18**, at the release-plan timestamp in
-    `DISCLOSURE_POLICY_ACTIVE_FROM`. Unset/future serves legacy; at/after the boot-parsed instant
-    lookup and enabled search use the 2027 policy. Malformed timestamps fail boot.
+    ```
+    curl -s https://rdap.cloud.tld.ee/rdap/domain/example.ee | jq .
+    ```
+
+    or with the command-line client (see [Command-line client: rdap-cli](#section/Command-line-client:-rdap-cli)):
+
+    ```
+    rdap-cli server add ee https://rdap.cloud.tld.ee/rdap
+    rdap-cli server use ee
+    rdap-cli domain example.ee
+    ```
+
+    Only HTTPS is served. Send `Accept: application/rdap+json` (plain `application/json` also
+    works). Every response is `application/rdap+json` and carries `rdapConformance`
+    (`rdap_level_0`, plus `redacted` when the response withholds data, plus `farv1` on `/help`
+    and the session endpoints) and `lang` (`en`); successful object responses also carry
+    `notices`.
+
+    # What you can ask
+
+    | Query | Request | Notes |
+    |-------|---------|-------|
+    | A domain | `GET /rdap/domain/{name}` | `{name}` with Estonian letters (`näide.ee`) or in punycode (`xn--nide-loa.ee`), any letter case, optional trailing dot. |
+    | Search domains by name | `GET /rdap/domains?name={pattern}` | See the rules below. The operator can switch search off; it then answers `501`. |
+    | Service information | `GET /rdap/help` | Notices, terms of service, rate-limit and authentication summary. |
+
+    `HEAD` works wherever `GET` does; any other method answers `405 Method Not Allowed`.
+
+    Not offered — these answer `501 Not Implemented`: nameserver and entity lookups
+    (`/nameserver/…`, `/entity/…`), IP and AS-number lookups (`/ip/…`, `/autnum/…`), and
+    nameserver / entity searches (`/nameservers`, `/entities`, `/domains?nsLdhName=…`,
+    `/domains?nsIp=…`). The nameservers, contacts and registrar of a domain are inside the domain
+    answer.
+
+    **Search rules.** One `*`, only at the end; at least 2 characters before it; `.ee` names only
+    (`exa*` and `exa*.ee` mean the same). A `*` at the start or in the middle answers `422`;
+    other malformed patterns answer `400`. At most 100 domains per answer — a truncation notice
+    says when the list was cut. Search answers never go above the detailed tier, even for
+    privileged callers.
+
+    **Inactive domains** (for example blocked, at auction, pending registration or pending
+    delete) answer with name, status, explanatory remarks and DNSSEC data if any; a `redacted`
+    entry lists each part that was removed. Privileged callers see the full record.
+
+    # Differentiated disclosure (privacy model)
+
+    `.ee` registration data contains personal data. The same domain gives different answers
+    depending on **who asks**: the structure is the same, only the disclosed data changes. The
+    `redacted` array (RFC 9537) in each answer lists exactly what was withheld from you, so you
+    can tell "hidden for privacy" from "does not exist"; a withheld name keeps an empty `fn`.
+
+    In plain terms (2027 policy):
+
+    * **Public** — anyone, no sign-in: domain status and dates; registrar name, website, phone,
+      e-mail and address; nameservers and DNSSEC. Names, e-mails and phones of the registrant and
+      contacts only where the person or company chose to publish them.
+    * **Detailed** — signed in with eeID: adds the domain's last-changed date and hold/delete
+      remarks; for a **company** registrant its name, registry code, country, e-mail and phone;
+      technical contacts that are companies. A private person's data stays hidden unless that
+      person chose to publish it — signing in alone never reveals it.
+    * **Privileged** — eeID **and** an access grant from EIS: all registration data the service
+      holds, nothing withheld. Privileged access cannot be requested through the service;
+      authorised organisations (police, CERT, RIA) arrange it with EIS, it is tied to a named
+      person's eeID identity and a recorded legal basis, and every privileged query is logged.
+
+    The exact rules follow.
+
+    Production activation of the 2027 policy is planned for **2027-01-18**, at the release-plan
+    timestamp in `DISCLOSURE_POLICY_ACTIVE_FROM`. Before that instant the legacy policy is
+    served; at/after it, lookup and search use the 2027 policy. Malformed timestamps fail boot.
 
     | 2027 tier | Who | What is disclosed |
     |-----------|-----|-------------------|
@@ -46,84 +114,184 @@ info:
     System-matched registrant phone is **not** public consent. Each contact uses its own kind/gates.
     Registrar email/formatted address and nameserver `ipAddresses` are shown at all 2027 tiers when
     present. Older blobs fall back to hostnames without IPs, no registrar email/address and individual
-    contacts. Missing fields have no phantom redaction. Natural-person identity codes/full addresses,
-    registrar registry numbers and DS data are absent from the blob and never fetched elsewhere.
-    Inactive public/detailed domains have the bare name/status/links/lang shape with no redacted;
-    privileged keeps the full mapping. Detailed/privileged 200 lookup/search responses use
-    `Cache-Control: private, no-store` from deploy under both policies.
+    contacts. Missing fields have no phantom redaction. Natural-person identity codes/full addresses
+    and registrar registry numbers are absent from the blob and never fetched elsewhere. DS records
+    (`secureDNS.dsData`) are shown at every tier when the registry record carries them.
+    Detailed/privileged 200 lookup/search responses use `Cache-Control: private, no-store` under
+    both policies.
 
-    **Legacy policy — until activation (planned 2027-01-18), or while the switch is unset/future:**
+    **Legacy policy — until activation (planned 2027-01-18), or while the switch is set to `legacy` or a future instant:**
 
     | Tier | Who | What is disclosed |
     |------|-----|-------------------|
     | **Anonymous** (default) | Any unauthenticated caller | Domain technical data + organisation (legal-person) contacts. **Natural-person registrant/contact name, e-mail and phone are removed**, and a `redacted[]` array (RFC 9537) describes what was withheld. |
-    | **Authenticated** | A caller presenting a valid RDAP-issued Bearer token | Reveals more than anonymous **only for an active ORG-registrant domain**: the organisation registrant's e-mail & phone and the full administrative/technical contact data. A **natural-person-registrant** domain is **identical to anonymous** even when authenticated (its administrative/technical natural-person name & e-mail stay redacted). |
-    | **Privileged** | An authenticated caller with an active registry-side authorisation grant (e.g. law enforcement / CERT / RIA) | The natural-person contact details lower tiers redact — the **registrant, administrative and technical** contact `fn` (name), `email` and `tel` (phone) unmasked — plus the org registrant's e-mail & phone. **No `redacted[]`**, and a *Privileged Access* notice records the legal basis. The service holds **no glue IP addresses, postal addresses, national identity codes or DS records** to disclose, so the structural fields (`objectClassName`, `ldhName`, `status`, domain-level events, nameserver host names, DNSKEY `keyData`) are **identical across all three tiers** — the privileged tier differs only by the unmasked contact vCards, the absent `redacted[]`, and the notice. |
+    | **Authenticated** | A caller presenting a valid RDAP-issued token | Reveals more than anonymous **only for an active ORG-registrant domain**: the organisation registrant's e-mail & phone and the full administrative/technical contact data. A **natural-person-registrant** domain is **identical to anonymous** even when authenticated (its administrative/technical natural-person name & e-mail stay redacted). |
+    | **Privileged** | An authenticated caller with an active registry-side authorisation grant (e.g. law enforcement / CERT / RIA) | The natural-person contact details lower tiers redact — the **registrant, administrative and technical** contact `fn` (name), `email` and `tel` (phone) unmasked — plus the org registrant's e-mail & phone. **No `redacted[]`**, and a *Privileged Access* notice records the legal basis. The service holds **no glue IP addresses, postal addresses or national identity codes** to disclose, so the structural fields (`objectClassName`, `ldhName`, `status`, domain-level events, nameserver host names, DNSSEC data) are **identical across all three tiers** — the privileged tier differs only by the unmasked contact vCards, the absent `redacted[]`, and the notice. |
 
     The redaction is enforced server-side; an anonymous caller can never obtain natural-person
-    PII by any query. See the three response examples on `GET /rdap/domain/{name}`.
-
-    ## Authentication
-
-    The API is **anonymous by default** — most callers send no credentials. To obtain the
-    authenticated or privileged tier you present an **RDAP-issued API token** — an opaque
-    Bearer credential minted by this service, **not** an eeID `id_token` (presenting a raw
-    eeID `id_token` no longer authenticates — it resolves to anonymous):
-
-    1. **Log in once, in a browser.** Open the **site root `/`** (or
-       `GET /rdap/farv1_session/login`) — it shows the ".ee RDAP" page with a **Log in with
-       eeID** button — and sign in. On success the service **mints an RDAP API token and
-       displays it exactly once** on the token page. Copy it; it cannot be retrieved again.
-    2. **Send it.** Pass it on every request as `Authorization: Bearer <rdap-api-token>`. On
-       each request the service hashes the presented token, looks it up by its keyed
-       HMAC-SHA-256 digest, and resolves your identity if the token is active (not expired,
-       not revoked). A missing / malformed / unknown / expired / revoked token is **silently
-       treated as anonymous** — never a `401` (fail-closed to the least-privileged tier).
-    3. **Privileged** access additionally requires an **active grant** registered for your
-       eeID subject on the registry side (Police / CERT / RIA). You do nothing extra — the
-       grant is looked up server-side; if none is active you receive the authenticated tier
-       (the service fails closed, never elevating on error). Privileged disclosure is **off by
-       default** and enabled per-operator.
-
-    The token is **opaque** (nothing decodes out of it — it is not a JWT), is stored
-    server-side only as a keyed HMAC digest, and is never logged. It carries a service-owned
-    TTL by class: a **`session`** token (the default, minted at login) lasts ~8 hours; a
-    **`machine`** token (for scripts / CI) lasts ~90 days. Mint additional tokens, list them,
-    and revoke them from the `farv1_session` token endpoints below. The
-    `farv1_openidcConfiguration` member of `GET /rdap/help` advertises the supported eeID
-    OpenID Connect modes and issuer.
-
-    ## Rate limiting
-
-    The service applies **tiered** rate limits: anonymous callers are limited by IP address
-    (IPv4, or IPv6 `/56` range), authenticated callers by identity + IP, and privileged
-    callers by identity + organisation. Search endpoints carry a stricter ceiling. When a
-    limit is exceeded the service returns **`429 Too Many Requests`** with a `Retry-After`
-    header (RFC 6585 §4). Limits are configurable and subject to operational change.
-
-    ## Errors
-
-    Every error renders the same RFC 9083 §6 error document
-    (`rdapConformance`, `lang`, `errorCode`, `title`, `description[]`) — with **generic**
-    messages that never reveal whether a specific record exists. The status-code story:
-
-    * **400** — a malformed query (a syntactically invalid domain name).
-    * **404** — not found / out of scope: an unknown record **or** a syntactically valid but
-      **non-`.ee`** exact lookup. The message is generic and never reveals whether a specific
-      record exists.
-    * **405** — a write verb (`POST/PUT/PATCH/DELETE`) on `/rdap/domain`.
-    * **429** — a rate limit was exceeded; carries a `Retry-After` header.
-    * **501** — not implemented: the **entity** and **nameserver** lookups (which this service
-      does not currently serve), **domain search** when its feature flag is disabled, and the
-      unimplemented query types `autnum` and `ip`.
-
-    There is no registry-outage `503` on the read path — all registration data is served from
-    a local store. (The non-RDAP `/up` health endpoint returns `503` when a dependency such as
-    the database or Redis is down; that is unrelated to RDAP lookups.)
+    PII by any query. See the response examples on `GET /rdap/domain/{name}`.
 
     > **Note on placeholder text.** Some notice / legal-basis wording in this service is a
     > pre-launch **placeholder** pending legal sign-off; it is reflected here as-is and is not
     > final legal text.
+
+    # Authentication
+
+    The API is **anonymous by default** — most callers send no credentials. To obtain the
+    detailed or privileged tier you present an **RDAP-issued API token** — an opaque credential
+    minted by this service, **not** an eeID `id_token`.
+
+    **1. Get a token.** Open the site root `/` (or `/rdap/farv1_session/login`) in a browser and
+    press **Log in with eeID**. After sign-in the page shows your **API token once**: copy it,
+    it cannot be shown again. That first token is a **session** token (~8 hours). On the same page
+    ("Issue another token") you can issue more:
+
+    | Class | Valid for | Use |
+    |-------|-----------|-----|
+    | `session` | ~8 hours | interactive work |
+    | `machine` | ~90 days | scripts and automated clients; give it a label, e.g. `ci-pipeline` |
+
+    A `machine` token can only be issued within **10 minutes** of signing in (otherwise the page
+    asks you to sign in again), and one person can hold at most **5** of them. A slot frees when a
+    token expires, or when it is revoked and was issued more than an hour ago.
+
+    **2. Send it** on every request, as a Bearer token:
+
+    ```
+    curl -s -H "Authorization: Bearer $TOKEN" https://rdap.cloud.tld.ee/rdap/domain/example.ee
+    ```
+
+    Clients that only support HTTP Basic authentication can send the token as the **password**;
+    the user name is ignored (`curl -u "any:$TOKEN" …`). Basic credentials sent by a browser from
+    another web site (`Sec-Fetch-Site: cross-site`) are refused. A browser in which you signed in
+    is also recognised by its `__Host-rdap_session` cookie.
+
+    A presented credential that is expired, revoked, unknown or malformed is refused with
+    **`401 Unauthorized`** and a `WWW-Authenticate` challenge — never silently answered as
+    anonymous. Remove the header to query anonymously. If the registry cannot be reached while the
+    token is being checked, the answer is `503` with `Retry-After: 30`.
+
+    **3. Privileged** access additionally requires an **active grant** registered for your eeID
+    subject on the registry side. You do nothing extra — the grant is looked up server-side; if none
+    is active, or the grant lookup fails, you receive the detailed tier (the service never elevates
+    on error). Privileged disclosure is **off by default** and enabled per operator.
+
+    **Manage and revoke tokens** at `/rdap/farv1_session/tokens` (after signing in): it lists your
+    tokens (label, class, issue and expiry time, last use) and revokes one or all of them; revoked
+    tokens stop working at once. Revoke a token whenever it may have leaked. **Log out** ends the
+    browser session and revokes the token issued at that login. Keep tokens secret: anyone holding
+    one sees what you see.
+
+    The token is **opaque** (it is not a JWT), is stored server-side only as a keyed HMAC
+    digest, and is never logged. The `farv1_openidcConfiguration` member of `GET /rdap/help`
+    advertises the supported eeID OpenID Connect modes and issuer.
+
+    # Rate limiting
+
+    Requests are limited per IP address (IPv6: per `/56` network) and per signed-in identity.
+    Defaults:
+
+    | Who | Limit |
+    |-----|-------|
+    | Public | 1 request per second, 2 000 per day |
+    | Signed in | 5 requests per second, 10 000 per day |
+    | Privileged | 10 requests per second, 50 000 per day |
+    | Search | 1 search per 10 seconds; public also 200 per day |
+
+    Any request that carries a credential is also limited to 5 per second from one IP address.
+    Windows are aligned to the clock (a burst that crosses a second boundary is counted in two
+    windows). Over a limit the service answers **`429 Too Many Requests`** with a `Retry-After`
+    header in seconds (RFC 6585 §4). The operator may change these numbers; `GET /rdap/help`
+    describes the policy in force.
+
+    # Errors
+
+    Every error renders the same RFC 9083 §6 error document
+    (`rdapConformance`, `lang`, `errorCode`, `title`, `description[]`) — with **generic**
+    messages that never reveal whether a specific record exists:
+
+    * **400** — a malformed domain name or search pattern.
+    * **401** — a bad, expired or revoked token, an `Authorization` header without a token, or
+      an expired browser session. Carries `WWW-Authenticate`.
+    * **404** — not found / out of scope: an unknown record **or** a syntactically valid but
+      **non-`.ee`** name.
+    * **405** — a method other than `GET`/`HEAD`; carries `Allow`.
+    * **422** — a search pattern with a `*` that is not at the end.
+    * **429** — a rate limit was exceeded; carries `Retry-After`.
+    * **501** — a query type the service does not offer (nameserver and entity lookups, `autnum`,
+      `ip`, nameserver/entity searches, and domain search when switched off).
+    * **503** — temporarily unavailable (the registry cannot be reached while a token is checked,
+      or the rate-limit store is down); carries `Retry-After`. Public lookups without a token are
+      served from a local copy and do not depend on the registry.
+
+    # Caching and browsers
+
+    * Public answers may be read from any web page (CORS `Access-Control-Allow-Origin: *`).
+    * Detailed and privileged answers are sent with `Cache-Control: private, no-store` and without
+      CORS headers, so other web sites cannot read them through your browser.
+
+    # Command-line client: rdap-cli
+
+    `rdap-cli` is EIS's command-line RDAP client. It prints a readable summary of a domain (or the
+    raw JSON with `--json`), signs in with eeID and keeps your token, and also queries the RDAP
+    server of any other zone listed in the IANA bootstrap registry. One binary, no dependencies.
+
+    **Install.** Download the file for your system from the
+    [latest release](https://github.com/internetee/rdap-cli/releases/latest):
+
+    | System | File |
+    |--------|------|
+    | Windows (x64) | `rdap-cli-x86_64-pc-windows-msvc.exe` |
+    | macOS, Apple Silicon | `rdap-cli-aarch64-apple-darwin` |
+    | macOS, Intel | `rdap-cli-x86_64-apple-darwin` |
+    | Linux (x64) | `rdap-cli-x86_64-unknown-linux-musl` |
+    | Linux (ARM64) | `rdap-cli-aarch64-unknown-linux-musl` |
+
+    Check the download against `SHA256SUMS` from the same release. On macOS and Linux rename the
+    file to `rdap-cli`, run `chmod +x rdap-cli` and move it to a folder on your `PATH` (for
+    example `/usr/local/bin`). The macOS files are not signed: if macOS refuses to open the file,
+    run `xattr -d com.apple.quarantine /usr/local/bin/rdap-cli` once. On Windows rename the file
+    to `rdap-cli.exe` and put it in a folder on your `PATH`; if SmartScreen warns about an unknown
+    publisher, choose "More info", then "Run anyway". `rdap-cli --version` checks the install.
+
+    **Choose the server.** `.ee` lookups, search and login go to the default server:
+
+    ```
+    rdap-cli server add ee https://rdap.cloud.tld.ee/rdap   # add (or change) a server
+    rdap-cli server use ee                                  # make it the default
+    rdap-cli server list                                    # * marks the default
+    ```
+
+    Any command can use another server once with `--server <name or URL>` or the `RDAP_SERVER`
+    environment variable.
+
+    **Look things up.**
+
+    ```
+    rdap-cli domain example.ee        # a .ee domain
+    rdap-cli domain näide.ee          # internationalised names as typed (or xn--…)
+    rdap-cli domain example.com       # other zones: server found via the IANA bootstrap registry
+    rdap-cli search 'exa*.ee'         # quote the pattern so the shell does not expand *
+    rdap-cli server-help              # the server's notices and terms
+    rdap-cli --json domain example.ee # raw RDAP JSON
+    ```
+
+    **Sign in for more data.** `rdap-cli login` opens the eeID login page in your browser; sign
+    in, copy the token the page shows and paste it at the prompt. rdap-cli checks it with the server
+    and saves it. For scripts, issue a `machine` token and either pipe it in once
+    (`printf '%s\n' "$TOKEN" | rdap-cli login`) or pass it per run in `RDAP_TOKEN`, which takes
+    precedence over the saved token. `rdap-cli status` shows the server and token in use.
+    `rdap-cli logout` deletes the token from your computer and opens the token page, where you
+    can revoke it on the server.
+
+    The token is only sent to the server it was saved for, never over plain `http://` (except to
+    `localhost`), never to bootstrap servers and never across redirects. Settings live in
+    `~/.config/rdap-cli/config.json` (Windows: `%USERPROFILE%\.config\rdap-cli\config.json`),
+    readable only by you.
+
+    **Errors** go to standard error with exit status 1; for `401`, `429` and `503` rdap-cli adds
+    what to do (sign in again, or how many seconds to wait). An HTML `404` means the server URL is
+    wrong — for `.ee` it ends in `/rdap`.
 
   contact:
     name: Estonian Internet Foundation
@@ -133,8 +301,8 @@ info:
     url: https://www.internet.ee/domains/whois-terms-and-conditions
 
 servers:
-  - url: https://st-rdap.infra.tld.ee
-    description: Staging server
+  - url: https://rdap.cloud.tld.ee
+    description: Staging server (EIS test data)
   - url: https://rdap.internet.ee
     description: Production server (placeholder host — to be confirmed at go-live)
 
@@ -145,8 +313,8 @@ tags:
     description: Exact domain lookup — the primary RDAP query.
   - name: Optional lookups
     description: >-
-      Nameserver, entity and domain-search endpoints. Each is gated by a server feature flag;
-      when its flag is off the path returns `501 Not Implemented` for every method.
+      Nameserver and entity lookups always answer `501 Not Implemented` (their data is inside
+      the domain answer). Domain search is switched on per operator; while off it answers `501`.
   - name: Authentication
     description: >-
       RFC 9560 `farv1` eeID session login and the browser session-state endpoints. Used to
@@ -156,7 +324,8 @@ tags:
 
 security:
   - {}                     # anonymous is allowed on every endpoint
-  - bearerAuth: []         # ...and an optional eeID Bearer token elevates the tier
+  - bearerAuth: []         # ...an RDAP-issued token elevates the tier
+  - basicAuth: []          # ...or the same token as the Basic password
 
 paths:
   /rdap/help:
@@ -173,12 +342,12 @@ paths:
         describing the OpenID Connect authentication options and the eeID issuer.
 
         This endpoint performs **no** registry database read; the body is fixed and
-        data-free. `GET` also serves `HEAD`; any other method returns `404`.
+        data-free. `GET` also serves `HEAD`; any other method returns `405`.
       x-codeSamples:
         - lang: curl
           label: Fetch help
           source: |
-            curl -sS https://st-rdap.infra.tld.ee/rdap/help | jq .
+            curl -sS https://rdap.cloud.tld.ee/rdap/help | jq .
       responses:
         '200':
           description: The help & terms document.
@@ -193,9 +362,9 @@ paths:
                     rdapConformance: ["rdap_level_0"]
                     lang: en
                     links:
-                      - value: https://st-rdap.infra.tld.ee/rdap/help
+                      - value: https://rdap.cloud.tld.ee/rdap/help
                         rel: self
-                        href: https://st-rdap.infra.tld.ee/rdap/help
+                        href: https://rdap.cloud.tld.ee/rdap/help
                         type: application/rdap+json
                     notices:
                       - title: Terms of Service
@@ -231,9 +400,9 @@ paths:
                     rdapConformance: ["rdap_level_0", "farv1"]
                     lang: en
                     links:
-                      - value: https://st-rdap.infra.tld.ee/rdap/help
+                      - value: https://rdap.cloud.tld.ee/rdap/help
                         rel: self
-                        href: https://st-rdap.infra.tld.ee/rdap/help
+                        href: https://rdap.cloud.tld.ee/rdap/help
                         type: application/rdap+json
                     farv1_openidcConfiguration:
                       sessionClientSupported: true
@@ -250,6 +419,10 @@ paths:
                         description:
                           - This service supports anonymous queries.
                           - Authenticated access via eeID is available.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
 
   /rdap/domain/{name}:
     get:
@@ -275,12 +448,12 @@ paths:
         - lang: curl
           label: Anonymous lookup
           source: |
-            curl -sS https://st-rdap.infra.tld.ee/rdap/domain/example.ee | jq .
+            curl -sS https://rdap.cloud.tld.ee/rdap/domain/example.ee | jq .
         - lang: curl
           label: Authenticated lookup (RDAP API token)
           source: |
             curl -sS -H "Authorization: Bearer ${RDAP_API_TOKEN}" \
-              https://st-rdap.infra.tld.ee/rdap/domain/example.ee | jq .
+              https://rdap.cloud.tld.ee/rdap/domain/example.ee | jq .
       responses:
         '200':
           description: The domain object, filtered to the caller's disclosure tier.
@@ -445,9 +618,9 @@ paths:
                         algorithm: 13
                         publicKey: AwEAAbcdEFG0987654321otherKeyMaterialBBBB
                     links:
-                    - value: https://st-rdap.infra.tld.ee/rdap/domain/policy-org-closed.ee
+                    - value: https://rdap.cloud.tld.ee/rdap/domain/policy-org-closed.ee
                       rel: self
-                      href: https://st-rdap.infra.tld.ee/rdap/domain/policy-org-closed.ee
+                      href: https://rdap.cloud.tld.ee/rdap/domain/policy-org-closed.ee
                       type: application/rdap+json
                     lang: en
                     redacted:
@@ -796,9 +969,9 @@ paths:
                       description:
                       - 'Domain is scheduled for deletion: 2026-12-01'
                     links:
-                    - value: https://st-rdap.infra.tld.ee/rdap/domain/policy-org-closed.ee
+                    - value: https://rdap.cloud.tld.ee/rdap/domain/policy-org-closed.ee
                       rel: self
-                      href: https://st-rdap.infra.tld.ee/rdap/domain/policy-org-closed.ee
+                      href: https://rdap.cloud.tld.ee/rdap/domain/policy-org-closed.ee
                       type: application/rdap+json
                     lang: en
                     redacted:
@@ -1129,9 +1302,9 @@ paths:
                       description:
                       - 'DNSSEC last changed: 2024-01-07T10:00:00Z'
                     links:
-                    - value: https://st-rdap.infra.tld.ee/rdap/domain/policy-org-closed.ee
+                    - value: https://rdap.cloud.tld.ee/rdap/domain/policy-org-closed.ee
                       rel: self
-                      href: https://st-rdap.infra.tld.ee/rdap/domain/policy-org-closed.ee
+                      href: https://rdap.cloud.tld.ee/rdap/domain/policy-org-closed.ee
                       type: application/rdap+json
                     lang: en
                     notices:
@@ -1183,9 +1356,9 @@ paths:
                     secureDNS:
                       delegationSigned: false
                     links:
-                      - value: https://st-rdap.infra.tld.ee/rdap/domain/kodu.ee
+                      - value: https://rdap.cloud.tld.ee/rdap/domain/kodu.ee
                         rel: self
-                        href: https://st-rdap.infra.tld.ee/rdap/domain/kodu.ee
+                        href: https://rdap.cloud.tld.ee/rdap/domain/kodu.ee
                         type: application/rdap+json
                     lang: en
                     redacted:
@@ -1254,9 +1427,9 @@ paths:
                       keyData:
                         - { flags: 257, protocol: 3, algorithm: 8, publicKey: AwEAAcabcDEF1234567890publickeyMaterialAAAA }
                     links:
-                      - value: https://st-rdap.infra.tld.ee/rdap/domain/xn--nide-loa.ee
+                      - value: https://rdap.cloud.tld.ee/rdap/domain/xn--nide-loa.ee
                         rel: self
-                        href: https://st-rdap.infra.tld.ee/rdap/domain/xn--nide-loa.ee
+                        href: https://rdap.cloud.tld.ee/rdap/domain/xn--nide-loa.ee
                         type: application/rdap+json
                     lang: en
                 authenticated:
@@ -1293,9 +1466,9 @@ paths:
                     secureDNS:
                       delegationSigned: false
                     links:
-                      - value: https://st-rdap.infra.tld.ee/rdap/domain/kodu.ee
+                      - value: https://rdap.cloud.tld.ee/rdap/domain/kodu.ee
                         rel: self
-                        href: https://st-rdap.infra.tld.ee/rdap/domain/kodu.ee
+                        href: https://rdap.cloud.tld.ee/rdap/domain/kodu.ee
                         type: application/rdap+json
                     lang: en
                     redacted:
@@ -1344,9 +1517,9 @@ paths:
                       keyData:
                         - { flags: 257, protocol: 3, algorithm: 8, publicKey: AwEAAcabcDEFtest }
                     links:
-                      - value: https://st-rdap.infra.tld.ee/rdap/domain/kodu.ee
+                      - value: https://rdap.cloud.tld.ee/rdap/domain/kodu.ee
                         rel: self
-                        href: https://st-rdap.infra.tld.ee/rdap/domain/kodu.ee
+                        href: https://rdap.cloud.tld.ee/rdap/domain/kodu.ee
                         type: application/rdap+json
                     lang: en
                     notices:
@@ -1356,12 +1529,18 @@ paths:
                             This response was produced under an active authorisation grant and
                             discloses data fields not available to anonymous or authenticated
                             callers. (Legal-basis text pending sign-off — placeholder.)
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
         '429':
           $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
   /rdap/nameserver/{name}:
     get:
@@ -1417,11 +1596,16 @@ paths:
         to the caller's disclosure tier) and links to its own exact-lookup URL. If the result
         set exceeds the server maximum it is shortened and a §9 truncation notice is appended;
         the response never reveals a total-match count.
+
+        Pattern rules: one `*`, only at the end; at least 2 characters before it; `.ee` names
+        only (`exa*` and `exa*.ee` are the same). A leading or inner `*` answers `422`; any other
+        malformed pattern answers `400`. At most 100 results (`RDAP_DOMAIN_SEARCH_MAX_RESULTS`).
+        Results never go above the detailed tier. `nsLdhName` / `nsIp` searches answer `501`.
       parameters:
         - name: name
           in: query
           required: true
-          description: The domain name search pattern (may contain `*`).
+          description: The domain name search pattern, with an optional trailing `*`.
           schema: { type: string }
           example: exam*.ee
       responses:
@@ -1443,14 +1627,22 @@ paths:
                     ldhName: example.ee
                     status: [active]
                     links:
-                      - value: https://st-rdap.infra.tld.ee/rdap/domain/example.ee
+                      - value: https://rdap.cloud.tld.ee/rdap/domain/example.ee
                         rel: self
-                        href: https://st-rdap.infra.tld.ee/rdap/domain/example.ee
+                        href: https://rdap.cloud.tld.ee/rdap/domain/example.ee
                         type: application/rdap+json
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/UnprocessableContent'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '501':
           $ref: '#/components/responses/NotImplemented'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
   /:
     get:
@@ -1487,7 +1679,7 @@ paths:
 
         ```
         curl -sS -H "Authorization: Bearer <rdap-api-token>" \
-          https://st-rdap.infra.tld.ee/rdap/domain/<name>.ee | jq .
+          https://rdap.cloud.tld.ee/rdap/domain/<name>.ee | jq .
         ```
 
         The eeID `id_token` itself is never shown, never used as a Bearer credential, and
@@ -1509,6 +1701,11 @@ paths:
         Requires the browser session established at login (an anonymous caller is redirected
         to the login surface). Choose the token **class** — `session` (~8 h, the default) or
         `machine` (~90 d, for scripts / CI) — and an optional free-text `label`.
+
+        A `machine` token is issued only within **10 minutes** of the eeID sign-in, and one person
+        holds at most **5** machine tokens (a slot frees when a token expires, or when it is revoked
+        and was requested more than an hour ago). Otherwise the answer is a `403` page that says
+        why and offers a fresh sign-in or the token list.
       requestBody:
         required: false
         content:
@@ -1533,6 +1730,12 @@ paths:
             The caller is not signed in (redirect to the login surface), or a transient
             registry-side error prevented the mint (redirect back to the login surface with a
             "temporarily unavailable" alert). The endpoint never returns a raw 5xx.
+        '403':
+          description: >-
+            Machine token not issued: the sign-in is older than 10 minutes, the cap of 5 machine
+            tokens is reached, or the active tokens could not be counted (HTML page, no token).
+          content:
+            text/html: {}
 
   /rdap/farv1_session/tokens:
     get:
@@ -1600,44 +1803,108 @@ paths:
   /rdap/farv1_session/status:
     get:
       tags: [Authentication]
-      summary: Current session state
+      summary: Current session state (RFC 9560 §5.3)
       operationId: sessionStatus
-      description: Reports the current browser session state. PII-safe — only an `authenticated` boolean.
+      description: |
+        Reports the browser session state as an RDAP `farv1_session` object: the eeID issuer and,
+        for an active session, `sessionInfo` (`tokenRefresh` and, when eeID sent it,
+        `tokenExpiration` in seconds). No name or personal code is returned. Available where the
+        operator has switched the farv1 flow on (`RDAP_FARV1_ENABLED`); otherwise `404`.
       responses:
         '200':
-          description: Session state.
+          description: An active session.
           content:
             application/rdap+json:
-              example: { authenticated: true }
+              example:
+                rdapConformance: ["rdap_level_0", "farv1"]
+                lang: en
+                farv1_session:
+                  iss: https://test-auth.eeid.ee/hydra-public/
+                  sessionInfo: { tokenExpiration: 3412, tokenRefresh: false }
+        '401':
+          description: The session has expired or has ended ("Log in again").
+        '409':
+          description: No session is active ("No session is active.").
+        '503':
+          description: The session state cannot be verified at the moment.
 
   /rdap/farv1_session/refresh:
     get:
       tags: [Authentication]
-      summary: Extend the local session idle clock
+      summary: Refresh the session (RFC 9560 §5.4)
       operationId: sessionRefresh
       description: |
-        Extends the local session idle timer and reports state. The service keeps **no**
-        OIDC refresh token (data minimisation), so a true token refresh is unavailable;
-        `tokenRefreshSupported` is always `false`. Never errors.
+        For an active session: when eeID supports token refresh and the session holds an eeID
+        refresh token, the eeID token is refreshed; otherwise only the local RDAP session idle
+        clock is extended. A `Session Refresh` notice says which happened. A failed eeID refresh
+        answers an RDAP error and does not extend the session. Same `401`/`409`/`503` as `status`
+        for a session that is not active.
       responses:
         '200':
-          description: Session state after refresh.
+          description: Session state after refresh, with a `Session Refresh` notice.
           content:
             application/rdap+json:
-              example: { authenticated: true, refreshed: true, tokenRefreshSupported: false }
+              example:
+                rdapConformance: ["rdap_level_0", "farv1"]
+                lang: en
+                notices:
+                  - title: Session Refresh
+                    description: ["The OP does not support token refresh; only the local RDAP session was extended."]
+                farv1_session:
+                  iss: https://test-auth.eeid.ee/hydra-public/
+                  sessionInfo: { tokenRefresh: false }
+        '401':
+          description: The session has expired, or the eeID refresh was refused.
+        '409':
+          description: No session is active.
+        '503':
+          description: The session state cannot be verified at the moment.
 
   /rdap/farv1_session/logout:
     get:
       tags: [Authentication]
-      summary: Sign out
+      summary: Sign out — confirmation page or RDAP-client logout (RFC 9560 §5.5)
       operationId: sessionLogout
       description: |
-        Clears the local session. When the eeID issuer advertises an `end_session_endpoint`,
-        also triggers RP-initiated logout at eeID; otherwise degrades to a local clear and a
-        redirect back. Never errors.
+        **Browser** (no `Accept: application/rdap+json`): shows a confirmation page with a
+        **Log out** button and changes nothing; the button sends the `POST` below.
+
+        **RDAP client** (`Accept: application/rdap+json`): ends the active session, revokes the
+        token issued at that login and answers `200` with a `Logout Result` notice. Same
+        `401`/`409` as `status` for a session that is not active; `503` when the logout could not
+        be confirmed (nothing was changed, retry).
+      responses:
+        '200':
+          description: Confirmation page (browser) or the logout result (RDAP client).
+          content:
+            text/html: {}
+            application/rdap+json: {}
+        '401':
+          description: The session has expired or has ended.
+        '409':
+          description: No session is active.
+        '503':
+          description: The logout was not confirmed; the session and its token are unchanged.
+    post:
+      tags: [Authentication]
+      summary: Sign out (browser form)
+      operationId: sessionLogoutPost
+      description: |
+        The CSRF-protected form behind the **Log out** button. Ends the browser session, revokes
+        the RDAP API token issued at that login, and — when eeID advertises an
+        `end_session_endpoint` — continues to eeID logout; otherwise back to the login page.
+        If that token could not be revoked, a page says so and shows when it expires.
       responses:
         '302':
           description: Redirect to the eeID end-session endpoint or back to the login surface.
+        '200':
+          description: The session ended, but the login's API token could not be revoked (HTML page).
+          content:
+            text/html: {}
+        '503':
+          description: The logout was not confirmed; the session is kept so the user can retry (HTML page).
+          content:
+            text/html: {}
 
   /up:
     get:
@@ -1661,9 +1928,16 @@ components:
       description: >-
         An **RDAP-issued API token** (an opaque string — not a JWT) minted after
         eeID login and shown once on the token page. Optional: when present
-        and active it elevates the response to the authenticated tier, and to the privileged
-        tier if an active registry grant exists for the token's subject. A missing / unknown /
-        expired / revoked token is treated as anonymous, never rejected.
+        and active it elevates the response to the detailed tier, and to the privileged
+        tier if an active registry grant exists for the token's subject. A presented token that
+        is unknown, expired, revoked or malformed is refused with `401`.
+    basicAuth:
+      type: http
+      scheme: basic
+      description: >-
+        The same RDAP-issued API token sent as the **password** of HTTP Basic authentication; the
+        user name is ignored. For clients that only support Basic. Refused (`401`) when a browser
+        sends it from another web site (`Sec-Fetch-Site: cross-site`).
 
   parameters:
     DomainName:
@@ -1676,6 +1950,66 @@ components:
       example: example.ee
 
   responses:
+    BadRequest:
+      description: Malformed domain name or search pattern.
+      content:
+        application/rdap+json:
+          schema: { $ref: '#/components/schemas/RdapError' }
+          example:
+            rdapConformance: ["rdap_level_0"]
+            lang: en
+            errorCode: 400
+            title: Bad Request
+            description: ["The requested domain name is not valid."]
+    Unauthorized:
+      description: |
+        A presented credential is not valid (unknown, expired or revoked token), the
+        `Authorization` header is malformed or has no token, or the browser session has
+        expired. Carries `WWW-Authenticate` with `Bearer` (plus `error="invalid_token"` for a
+        rejected token) and `Basic` challenges. Never answered as anonymous: remove the header to
+        query anonymously.
+      headers:
+        WWW-Authenticate:
+          schema: { type: string }
+          example: 'Bearer realm="rdap.cloud.tld.ee", error="invalid_token", Basic realm="rdap.cloud.tld.ee", charset="UTF-8"'
+      content:
+        application/rdap+json:
+          schema: { $ref: '#/components/schemas/RdapError' }
+          example:
+            rdapConformance: ["rdap_level_0"]
+            lang: en
+            errorCode: 401
+            title: Unauthorized
+            description: ["The presented credential is not valid."]
+    UnprocessableContent:
+      description: A search pattern with a `*` that is not at the end.
+      content:
+        application/rdap+json:
+          schema: { $ref: '#/components/schemas/RdapError' }
+          example:
+            rdapConformance: ["rdap_level_0"]
+            lang: en
+            errorCode: 422
+            title: Unprocessable Content
+            description: ["Only a trailing wildcard is supported in search patterns."]
+    ServiceUnavailable:
+      description: |
+        Temporarily unavailable: the registry could not be reached while a presented token was
+        checked, or the rate-limit store is down. Carries `Retry-After` (30 seconds). Requests
+        without a credential are not affected by a registry outage.
+      headers:
+        Retry-After:
+          schema: { type: string }
+          example: "30"
+      content:
+        application/rdap+json:
+          schema: { $ref: '#/components/schemas/RdapError' }
+          example:
+            rdapConformance: ["rdap_level_0"]
+            lang: en
+            errorCode: 503
+            title: Service Unavailable
+            description: ["The credential cannot be checked right now. Try again later."]
     NotFound:
       description: |
         Not found / out of scope. Returned for an unknown record **or** a syntactically valid
@@ -1689,7 +2023,7 @@ components:
             lang: en
             errorCode: 404
             title: Not Found
-            description: ["The requested object does not exist or is out of scope."]
+            description: ["The requested object does not exist."]
     MethodNotAllowed:
       description: The HTTP method is not allowed on this path (only `GET`/`HEAD` are).
       content:
@@ -1700,14 +2034,14 @@ components:
             lang: en
             errorCode: 405
             title: Method Not Allowed
-            description: ["This method is not supported on this resource."]
+            description: ["The HTTP method is not allowed for this resource."]
     TooManyRequests:
       description: Rate limit exceeded. Carries a `Retry-After` header (RFC 6585 §4).
       headers:
         Retry-After:
           description: Seconds (or an HTTP-date) until the caller may retry.
           schema: { type: string }
-          example: "60"
+          example: "1"
       content:
         application/rdap+json:
           schema: { $ref: '#/components/schemas/RdapError' }
@@ -1716,12 +2050,13 @@ components:
             lang: en
             errorCode: 429
             title: Too Many Requests
-            description: ["Rate limit exceeded. Retry after the period indicated by the Retry-After header."]
+            description: ["Request rate limit exceeded. Please slow down and retry after 1 second(s)."]
     NotImplemented:
       description: |
-        Not implemented. Returned for the **entity** and **nameserver** lookups (which this
-        service does not currently serve), for **domain search** when its feature flag is
-        disabled, and for the unimplemented query types `autnum` and `ip`.
+        Not implemented. Returned for the **entity** and **nameserver** lookups (their data is
+        inside the domain answer), for **domain search** when it is switched off and for
+        `nsLdhName` / `nsIp` searches, for `/nameservers` and `/entities`, and for the
+        unimplemented query types `autnum` and `ip`.
       content:
         application/rdap+json:
           schema: { $ref: '#/components/schemas/RdapError' }
@@ -1730,7 +2065,7 @@ components:
             lang: en
             errorCode: 501
             title: Not Implemented
-            description: ["This query type is not supported by this service."]
+            description: ["This RDAP query type is not supported."]
   schemas:
     RdapConformance:
       type: array
@@ -1827,8 +2162,8 @@ components:
     SecureDNS:
       type: object
       description: >-
-        DNSSEC delegation data. Only `keyData` (from DNSKEY records) is emitted; the service
-        holds no DS records, so no `dsData` member is produced at any tier.
+        DNSSEC delegation data: `keyData` from the DNSKEY records and, when the registry record
+        carries DS records, `dsData`. With DS records present, `delegationSigned` follows them.
       properties:
         delegationSigned: { type: boolean }
         keyData:
@@ -1840,6 +2175,15 @@ components:
               protocol: { type: integer, example: 3 }
               algorithm: { type: integer, example: 8 }
               publicKey: { type: string }
+        dsData:
+          type: array
+          items:
+            type: object
+            properties:
+              keyTag: { type: integer, example: 46448 }
+              algorithm: { type: integer, example: 8 }
+              digestType: { type: integer, example: 2 }
+              digest: { type: string }
 
     Redaction:
       type: object
